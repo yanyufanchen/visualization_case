@@ -1,0 +1,26 @@
+{
+  "name": "particle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "粒子案例库：Three.js r187 + threejs-particle-fluids",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "keywords": [
+    "three",
+    "webgpu",
+    "particles",
+    "fluid"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "three": "0.187.0",
+    "threejs-particle-fluids": "0.2.0"
+  },
+  "devDependencies": {
+    "vite": "^6.4.6"
+  }
+}

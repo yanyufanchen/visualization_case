@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>唐门 · 俪影飞星 | WebGPU + TSL 程序化侠客</title>
+<style>
+  :root{
+    --gold:#e3c27c;
+    --paper:#efe6d2;
+    --purple:#6d4f9e;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;overflow:hidden;background:#07090f;color:var(--paper);
+    font-family:"Songti SC","STSong","Noto Serif CJK SC",serif;-webkit-user-select:none;user-select:none}
+  #stage{position:fixed;inset:0}
+  #stage canvas{display:block;width:100%;height:100%;touch-action:none}
+
+  /* 左上角标题 */
+  #title{position:fixed;left:max(3%,18px);top:max(3%,16px);z-index:5;pointer-events:none}
+  #title h1{margin:0;font-size:clamp(20px,2.2vw,30px);letter-spacing:.30em;font-weight:600;
+    color:#fdf6e3;text-shadow:0 2px 16px #000a}
+  #title p{margin:6px 0 0;font-size:11px;letter-spacing:.34em;color:var(--gold);opacity:.85}
+  #title em{display:block;margin-top:10px;font-style:normal;font-size:11px;letter-spacing:.16em;
+    color:#a9b4c8;line-height:1.9;max-width:min(52vw,420px)}
+
+  /* 右下角说明 */
+  #hint{position:fixed;right:max(3%,18px);bottom:max(3%,16px);z-index:5;pointer-events:none;
+    text-align:right;font-size:11.5px;letter-spacing:.12em;color:#c9b283cc;line-height:2}
+  #hint b{color:#f0dfb6;font-weight:500}
+
+  /* 加载 / 报错遮罩 */
+  #busy{position:fixed;inset:0;display:grid;place-content:center;gap:14px;text-align:center;z-index:20;
+    background:radial-gradient(circle at 50% 42%,#141a2b,#05070c 72%);transition:opacity .7s}
+  #busy.done{opacity:0;pointer-events:none}
+  #busy h2{margin:0;font-size:clamp(20px,3vw,32px);letter-spacing:.28em;color:#fff3ce;font-weight:600}
+  #busy span{font-size:12px;letter-spacing:.2em;color:#8ea1a4}
+  #busy.error h2{color:#e79a8b}
+  #busy.error span{color:#d7a9a2;letter-spacing:.06em;line-height:1.9;max-width:min(80vw,560px)}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+
+<div id="title">
+  <h1>唐门 · 俪影飞星</h1>
+  <p>TIAN YA MING YUE DAO</p>
+  <em>纯程序化建模：基础几何体拼接 · NodeMaterial + TSL · 无任何外部模型或贴图</em>
+</div>
+
+<div id="hint">
+  <b>拖拽</b>旋转视角 · <b>滚轮</b>缩放<br>
+  T-pose 静态造型 · 分部件独立 Group
+</div>
+
+<div id="busy">
+  <h2>正在构筑侠客</h2>
+  <span>WebGPU / WebGL2 · 程序化材质编译中</span>
+</div>
+
+<script type="module">
+  import { mountTangmenPreview } from './src/wuxia-tangmen.js';
+
+  const busy = document.getElementById('busy');
+
+  try {
+    window.__tangmen = await mountTangmenPreview(document.getElementById('stage'));
+    busy.classList.add('done');
+  } catch (err) {
+    busy.classList.add('error');
+    busy.innerHTML = '<h2>渲染器初始化失败</h2><span>' +
+      (err && err.message ? err.message : String(err)) +
+      '</span>';
+    console.error(err);
+  }
+</script>
+</body>
+</html>

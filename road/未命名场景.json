@@ -1,0 +1,229 @@
+{
+  "version": 4,
+  "meta": {
+    "id": "scene_7330dc6dded9",
+    "name": "未命名场景",
+    "desc": "",
+    "createdAt": "2026-12-17T07:57:24.329Z",
+    "updatedAt": "2026-12-20T01:39:17.936Z"
+  },
+  "globalConfig": {
+    "scene": {
+      "worldSize": 1000,
+      "axesHelper": true,
+      "background": "#1b1e24",
+      "ambient": {
+        "color": "#ffffff",
+        "intensity": 0.5
+      },
+      "fog": {
+        "enabled": true,
+        "color": "#c8d8e8",
+        "density": 0.00032,
+        "height": 0,
+        "falloff": 0.02,
+        "start": 40
+      }
+    },
+    "sky": {
+      "kind": "physical",
+      "color": "#8fb8de",
+      "topColor": "#5b8fc9",
+      "bottomColor": "#dfe9f2"
+    },
+    "sun": {
+      "timeOfDay": 9.5,
+      "azimuth": 135,
+      "elevation": 45,
+      "intensity": 2.4,
+      "color": "#fff4e0",
+      "shadow": true
+    },
+    "camera": {
+      "position": {
+        "x": 106.67225962065477,
+        "y": 119.60595094563982,
+        "z": 115.57504249686357
+      },
+      "target": {
+        "x": 117.68741805914273,
+        "y": -15.77384004012362,
+        "z": 19.09857926625886
+      },
+      "fov": 50,
+      "near": 0.1,
+      "far": 5000
+    },
+    "controls": {
+      "enableDamping": true,
+      "dampingFactor": 0.08,
+      "minDistance": 1.5,
+      "maxDistance": 1600,
+      "maxPolarAngle": 1.5550883635269477,
+      "zoomSpeed": 1,
+      "rotateSpeed": 1,
+      "panSpeed": 1,
+      "autoRotate": false,
+      "autoRotateSpeed": 0.6
+    },
+    "renderer": {
+      "quality": "high",
+      "exposure": 1,
+      "tonemapping": "ACESFilmic",
+      "shadowMapSize": 2048,
+      "antialias": true,
+      "pixelRatio": 2
+    }
+  },
+  "models": [
+    {
+      "id": "obj_186ec93983ab",
+      "name": "双车道道路",
+      "type": "road",
+      "visible": true,
+      "locked": false,
+      "transform": {
+        "position": {
+          "x": 0,
+          "y": 0,
+          "z": 0
+        },
+        "rotation": {
+          "x": 0,
+          "y": 0,
+          "z": 0
+        },
+        "scale": {
+          "x": 1,
+          "y": 1,
+          "z": 1
+        }
+      },
+      "materialId": "mat_8efbbfde5899",
+      "assetId": null,
+      "params": {
+        "laneWidth": 5,
+        "lanes": 2,
+        "roughness": 0.93,
+        "metalness": 0
+      },
+      "points": [],
+      "resourceId": "builtin.plot.road001",
+      "emissiveFollowsTime": true,
+      "props": {
+        "road": {
+          "segments": [
+            {
+              "id": "road_15543b4f086a",
+              "points": [
+                [
+                  -180.4454489209355,
+                  56.18141139977038
+                ],
+                [
+                  31.882303154066424,
+                  40.08566972922449
+                ]
+              ],
+              "type": "twoRoad"
+            },
+            {
+              "id": "road_3fc1a53d5490",
+              "points": [
+                [
+                  31.882303154066424,
+                  40.08566972922449
+                ],
+                [
+                  203.2563962795733,
+                  30.220745623309227
+                ]
+              ],
+              "type": "twoRoad"
+            },
+            {
+              "id": "road_e5cb72b6bc73",
+              "points": [
+                [
+                  24.35048260459598,
+                  40.65662777257232
+                ],
+                [
+                  -52.02286553130668,
+                  -29.754021959118887
+                ]
+              ],
+              "type": "twoRoad"
+            },
+            {
+              "id": "road_623c3ad84f83",
+              "points": [
+                [
+                  64.79812151914861,
+                  38.19091396927527
+                ],
+                [
+                  106.12196958835597,
+                  -28.09553410729123
+                ]
+              ],
+              "type": "twoRoad"
+            },
+            {
+              "id": "road_d834b98ab180",
+              "points": [
+                [
+                  146.6978609027877,
+                  33.47646326917941
+                ],
+                [
+                  149.80660728594577,
+                  81.81112824046613
+                ]
+              ],
+              "type": "twoRoad"
+            }
+          ],
+          "roadStyles": {
+            "twoRoad": {
+              "laneCount": 2,
+              "laneColor": "#ffffff"
+            },
+            "fourRoad": {
+              "style": "fourRoad",
+              "label": "四车道道路",
+              "laneCount": 4,
+              "laneColor": "#ffffff"
+            }
+          },
+          "laneWidth": 5
+        }
+      }
+    }
+  ],
+  "materials": [
+    {
+      "id": "mat_8efbbfde5899",
+      "name": "双车道道路材质",
+      "type": "MeshStandardMaterial",
+      "color": "#3b3f46",
+      "roughness": 0.93,
+      "metalness": 0,
+      "opacity": 1,
+      "emissive": "#000000",
+      "wireframe": false,
+      "flatShading": false,
+      "maps": {}
+    }
+  ],
+  "terrain": {
+    "enabled": true,
+    "seed": 1,
+    "size": 1000,
+    "heightScale": 65,
+    "erosion": 0.7,
+    "segments": 256,
+    "plainRatio": 0.6,
+    "strokes": []
+  }
+}

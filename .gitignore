@@ -1,0 +1,8 @@
+node_modules/
+.vite/
+
+game001/analysis/
+
+.DS_Store
+Thumbs.db
+*.log

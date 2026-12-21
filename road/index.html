@@ -1,0 +1,1113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>绘制工具 - Three.js 0.187.0</title>
+	<style>
+		:root {
+			--panel-bg: rgba(20, 24, 30, 0.92);
+			--panel-border: rgba(255, 255, 255, 0.12);
+			--text: #e6e9ef;
+			--muted: #9aa3ad;
+			--accent: #4c8dff;
+		}
+
+		* { box-sizing: border-box; }
+
+		html, body {
+			margin: 0;
+			padding: 0;
+			width: 100%;
+			height: 100%;
+			overflow: hidden;
+			background: #101318;
+			font-family: "Microsoft YaHei", "PingFang SC", -apple-system, sans-serif;
+			color: var(--text);
+		}
+
+		#app { position: relative; width: 100%; height: 100%; }
+		#app canvas { display: block; }
+		#app.drawing canvas { cursor: crosshair; }
+
+		#panel {
+			position: absolute;
+			top: 16px;
+			left: 16px;
+			width: 300px;
+			padding: 16px;
+			background: var(--panel-bg);
+			border: 1px solid var(--panel-border);
+			border-radius: 12px;
+			backdrop-filter: blur(8px);
+			user-select: none;
+			z-index: 10;
+		}
+
+		#panel h1 {
+			margin: 0 0 4px;
+			font-size: 16px;
+			font-weight: 600;
+		}
+
+		#panel .subtitle {
+			margin: 0 0 14px;
+			font-size: 12px;
+			color: var(--muted);
+		}
+
+		.legend {
+			display: flex;
+			gap: 12px;
+			margin: 12px 0 4px;
+			font-size: 12px;
+			color: var(--muted);
+		}
+
+		.legend .dot {
+			display: inline-block;
+			width: 10px;
+			height: 10px;
+			border-radius: 2px;
+			margin-right: 4px;
+			vertical-align: -1px;
+		}
+
+		.field {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			margin-bottom: 12px;
+			font-size: 13px;
+		}
+
+		.field label { flex: 0 0 auto; color: var(--text); }
+		.field .value {
+			min-width: 40px;
+			text-align: right;
+			font-variant-numeric: tabular-nums;
+			color: var(--accent);
+		}
+
+		.field input[type="range"] {
+			flex: 1;
+			margin: 0 10px;
+			accent-color: var(--accent);
+		}
+
+		.field input[type="color"] {
+			width: 40px;
+			height: 26px;
+			padding: 0;
+			border: 1px solid var(--panel-border);
+			border-radius: 6px;
+			background: transparent;
+			cursor: pointer;
+		}
+
+		.field select {
+			flex: 1;
+			margin-left: 10px;
+			padding: 4px 6px;
+			background: #1c2128;
+			color: var(--text);
+			border: 1px solid var(--panel-border);
+			border-radius: 6px;
+		}
+
+		.field input[type="checkbox"] {
+			width: 16px;
+			height: 16px;
+			accent-color: var(--accent);
+			cursor: pointer;
+		}
+
+		.group {
+			margin-top: 12px;
+			padding-top: 10px;
+			border-top: 1px solid var(--panel-border);
+		}
+
+		.group > summary {
+			list-style: none;
+			cursor: pointer;
+			font-size: 13px;
+			color: var(--muted);
+		}
+
+		.group > summary::-webkit-details-marker { display: none; }
+		.group > summary::before { content: "▸ "; }
+		.group[open] > summary::before { content: "▾ "; }
+		.group > summary:hover { color: var(--text); }
+		.group .body { padding-top: 12px; }
+
+		.actions {
+			display: flex;
+			gap: 8px;
+			margin-top: 16px;
+			padding-top: 14px;
+			border-top: 1px solid var(--panel-border);
+		}
+
+		button {
+			flex: 1;
+			padding: 8px;
+			background: var(--accent);
+			color: #fff;
+			border: 1px solid transparent;
+			border-radius: 8px;
+			font-size: 13px;
+			cursor: pointer;
+		}
+
+		button:hover:not(:disabled) { filter: brightness(1.1); }
+
+		button.secondary {
+			background: #262c35;
+			border-color: var(--panel-border);
+			color: var(--text);
+		}
+
+		button:disabled {
+			opacity: 0.4;
+			cursor: not-allowed;
+			filter: none;
+		}
+
+		#hint {
+			position: absolute;
+			bottom: 16px;
+			left: 50%;
+			transform: translateX(-50%);
+			padding: 6px 14px;
+			background: var(--panel-bg);
+			border: 1px solid var(--panel-border);
+			border-radius: 20px;
+			font-size: 12px;
+			color: var(--muted);
+			z-index: 10;
+			white-space: nowrap;
+		}
+
+		#examplePanel {
+			position: absolute;
+			top: 16px;
+			right: 16px;
+			width: 250px;
+			padding: 12px 14px;
+			background: var(--panel-bg);
+			border: 1px solid var(--panel-border);
+			border-radius: 12px;
+			backdrop-filter: blur(8px);
+			user-select: none;
+			z-index: 10;
+		}
+
+		#examplePanel h2 {
+			margin: 0 0 10px;
+			font-size: 13px;
+			font-weight: 600;
+		}
+
+		#examplePanel select {
+			width: 100%;
+			padding: 5px 6px;
+			background: #1c2128;
+			color: var(--text);
+			border: 1px solid var(--panel-border);
+			border-radius: 6px;
+		}
+
+		#dataPanel {
+			position: absolute;
+			left: 16px;
+			bottom: 16px;
+			width: 320px;
+			max-height: 42vh;
+			display: flex;
+			flex-direction: column;
+			background: var(--panel-bg);
+			border: 1px solid var(--panel-border);
+			border-radius: 12px;
+			backdrop-filter: blur(8px);
+			overflow: hidden;
+			z-index: 10;
+		}
+
+		#dataPanel h2 {
+			margin: 0;
+			padding: 10px 14px;
+			font-size: 13px;
+			font-weight: 600;
+			border-bottom: 1px solid var(--panel-border);
+		}
+
+		#dataTree {
+			overflow: auto;
+			padding: 8px 12px 10px;
+			font-family: Consolas, "Courier New", monospace;
+			font-size: 11px;
+			line-height: 1.6;
+			user-select: text;
+		}
+
+		.tree-row {
+			white-space: nowrap;
+		}
+
+		.tree-row summary {
+			cursor: pointer;
+			color: var(--muted);
+		}
+
+		.tree-row summary:hover { color: var(--text); }
+
+		.tree-key { color: #7fb0ff; }
+		.tree-tag { color: var(--muted); }
+		.tree-val.string { color: #9fd68f; }
+		.tree-val.number { color: #ffb86b; }
+		.tree-val.boolean { color: #c3a6ff; }
+	</style>
+</head>
+<body>
+	<div id="app"></div>
+
+	<div id="panel">
+		<h1>绘制工具</h1>
+		<p class="subtitle">Three.js 0.187.0 · WebGPU + TSL</p>
+
+		<div class="field">
+			<label>绘制内容</label>
+			<select id="drawTool">
+				<option value="road" selected>道路</option>
+			</select>
+		</div>
+
+		<!-- 每个绘制内容一组配置，按绘制内容切换显隐；新增组件时在这里加同名 data-tool 区块 -->
+		<div id="roadConfig" data-tool="road">
+			<div class="field">
+				<label>道路类型</label>
+				<select id="roadType">
+					<option value="twoRoad" selected>两车道路</option>
+					<option value="fourRoad">四车道路</option>
+				</select>
+			</div>
+
+			<div class="field">
+				<label>道路结构</label>
+				<select id="roadStructure">
+					<option value="line" selected>直线</option>
+					<option value="curve">曲线</option>
+				</select>
+			</div>
+
+			<div class="legend">
+				<span><span class="dot" style="background:#2f3237"></span>主路面</span>
+				<span><span class="dot" style="background:#96948e"></span>人行道</span>
+				<span><span class="dot" style="background:#e8e6de"></span>车道线</span>
+			</div>
+
+			<details class="group">
+				<summary>标线样式</summary>
+				<div class="body">
+					<div class="field">
+						<label>车道线宽度</label>
+						<input type="range" id="lineWidth" min="0.1" max="3" step="0.05" value="0.25">
+						<span class="value" id="lineWidthVal">0.25</span>
+					</div>
+
+					<div class="field">
+						<label>车道线颜色</label>
+						<input type="color" id="lineColor" value="#e8e6de">
+					</div>
+
+					<div class="field">
+						<label>车道线样式</label>
+						<select id="lineStyle">
+							<option value="dashed" selected>虚线</option>
+							<option value="solid">实线</option>
+							<option value="double">双线</option>
+						</select>
+					</div>
+
+					<div class="field">
+						<label>虚线长度</label>
+						<input type="range" id="dashLength" min="1" max="10" step="0.5" value="4">
+						<span class="value" id="dashLengthVal">4</span>
+					</div>
+
+					<div class="field">
+						<label>虚线间隔</label>
+						<input type="range" id="gapLength" min="1" max="10" step="0.5" value="4">
+						<span class="value" id="gapLengthVal">4</span>
+					</div>
+
+					<div class="field">
+						<label>显示边缘线</label>
+						<input type="checkbox" id="showEdge" checked>
+					</div>
+
+					<button class="secondary" id="reset">重置标线样式</button>
+				</div>
+			</details>
+		</div>
+
+		<div class="actions">
+			<button id="startDraw">开始绘制</button>
+			<button class="secondary" id="endDraw" disabled>结束绘制</button>
+		</div>
+	</div>
+
+	<div id="hint">鼠标左键旋转 · 滚轮缩放 · 右键平移</div>
+
+	<div id="examplePanel">
+		<h2>示例场景</h2>
+		<select id="example"></select>
+	</div>
+
+	<div id="dataPanel">
+		<h2>道路数据结构</h2>
+		<div id="dataTree"></div>
+	</div>
+
+	<script type="importmap">
+		{
+			"imports": {
+				"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+				"three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+				"three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+				"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+			}
+		}
+	</script>
+
+	<script type="module">
+		import * as THREE from 'three/webgpu';
+		import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+		import { RoadGenerator, createRoadExamples, cloneRoadData } from './libs/index.js';
+
+		// 用户自定义车道线样式（color 为 null 时回落到 roadStyles.laneColor）
+		// 细白标线（约 0.25m），边线为单条白色实线（edgeDouble 可切换成双线）
+		const laneLineOptions = {
+			color: '#e8e6de',
+			width: 0.25,
+			style: 'dashed',
+			dashLength: 4,
+			gapLength: 4,
+			edge: true,
+			edgeStyle: 'solid',
+			edgeDouble: false,
+			edgeSpacing: 0.55
+		};
+
+		const container = document.getElementById('app');
+		const scene = new THREE.Scene();
+		scene.background = new THREE.Color(0x101318);
+
+		const camera = new THREE.PerspectiveCamera(55, container.clientWidth / container.clientHeight, 1, 20000);
+		camera.position.set(0, 600, 800);
+
+		// 与 city.html 一致：WebGPU 渲染器 + ACES 色调映射。
+		// 浏览器不支持 WebGPU 时 WebGPURenderer 会自动回退到 WebGL2 后端。
+		const renderer = new THREE.WebGPURenderer({ antialias: true });
+		renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+		renderer.setSize(container.clientWidth, container.clientHeight);
+		renderer.toneMapping = THREE.ACESFilmicToneMapping;
+		renderer.toneMappingExposure = 1;
+		container.appendChild(renderer.domElement);
+
+		const controls = new OrbitControls(camera, renderer.domElement);
+		controls.enableDamping = true;
+		controls.dampingFactor = 0.08;
+
+		// 光照
+		const hemi = new THREE.HemisphereLight(0xffffff, 0x223, 1.2);
+		scene.add(hemi);
+		const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+		sun.position.set(300, 600, 300);
+		scene.add(sun);
+
+		// 地面：路外的地坪，比路面更暗
+		const ground = new THREE.Mesh(
+			new THREE.PlaneGeometry(4000, 4000),
+			new THREE.MeshStandardMaterial({ color: 0x2b3137, roughness: 1 })
+		);
+		ground.rotation.x = -Math.PI / 2;
+		ground.position.y = -0.25;
+		scene.add(ground);
+
+		let road;
+		let roadData = null;
+
+		function rebuild() {
+			if (road) {
+				scene.remove(road.group);
+				road.dispose();
+			}
+			road = new RoadGenerator({ roadData, laneLine: laneLineOptions });
+			scene.add(road.group);
+			buildSnapTargets();
+			// 绘制中重建道路（落点、改标线样式）时同步刷新道路提示，保证预览与落地道路一致
+			if (draw.active) updatePreview(previewCursor);
+		}
+
+		function fitCamera(data) {
+			let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+			(data.segments || []).forEach(s => {
+				// 新结构：points 折线逐点统计；曲线段还要把控制点算进包围盒
+				const points = s.points || [s.start, s.end, s.control || s.controlPoint];
+				points.forEach(p => {
+					if (!p) return;
+					minX = Math.min(minX, p[0]);
+					maxX = Math.max(maxX, p[0]);
+					minZ = Math.min(minZ, p[1]);
+					maxZ = Math.max(maxZ, p[1]);
+				});
+			});
+			if (!Number.isFinite(minX)) return;
+			const cx = (minX + maxX) / 2;
+			const cz = (minZ + maxZ) / 2;
+			const size = Math.max(maxX - minX, maxZ - minZ) + 120;
+			controls.target.set(cx, 0, cz);
+			camera.position.set(cx, size * 0.85, cz + size);
+			camera.near = 1;
+			camera.far = size * 12;
+			camera.updateProjectionMatrix();
+			controls.update();
+		}
+
+		// ---------- 绘制会话 ----------
+		// tool: 绘制内容（road，后续可扩展）；structure: 道路结构（line / curve）；type: 道路类型
+		// points: 已落的点（直线只保留 1 个锚点，曲线保留 起点 / 控制点）；
+		// segment: 直线绘制中正在延伸的那条折线路段（后续折点直接追加进它）；
+		// created: 本次会话已生成的路段数，结束绘制时用于提示
+		const draw = { active: false, tool: 'road', structure: 'line', type: 'twoRoad', points: [], segment: null, created: 0 };
+		let segmentSeq = 0;
+
+		const raycaster = new THREE.Raycaster();
+		const pointerNDC = new THREE.Vector2();
+		// 绘制平面固定为 y = 0（道路自身也是平面，高度由组件内部处理）
+		const drawPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+		const previewGroup = new THREE.Group();
+		previewGroup.name = 'drawPreview';
+		scene.add(previewGroup);
+
+		// 中心线用半透明蓝，压在真实路面预览之上只做参考，不抢描边的视觉
+		const previewLineMat = new THREE.LineBasicMaterial({ color: 0x4c8dff, depthTest: false, transparent: true, opacity: 0.45 });
+		const previewPointMat = new THREE.PointsMaterial({ color: 0xffc46b, size: 10, sizeAttenuation: false, depthTest: false });
+
+		// ---------- 道路提示 ----------
+		// 道路提示不是画一条线，而是把「待生成的这一段」单独喂给同一个道路组件实时生成
+		// 真实路面（含人行道、车道线、路口收口），再给每块铺装网格描一圈蓝边：
+		// 用户看到的就是即将创建的道路形态本身，而不是抽象的示意线。
+		let previewRoad = null;
+		let previewOutline = null;
+		const OUTLINE_COLOR = 0x4c8dff;
+		// 棱线夹角阈值：小于这个角度的相邻面视为共面，不描边（否则三角化的顶面会被画满格子）
+		const OUTLINE_ANGLE = 20;
+		const outlineMat = new THREE.LineBasicMaterial({ color: OUTLINE_COLOR, depthTest: false, transparent: true, opacity: 0.9 });
+
+		// 吸附提示圈：绘制时命中吸附点就显示，端点吸附为绿色，中线吸附为黄色
+		// 半径按「相机距离 × SNAP_RING_SCALE」缩放，屏幕上保持约 45px 直径的固定观感
+		const snapRingGeo = new THREE.RingGeometry(1.7, 2.4, 48);
+		snapRingGeo.rotateX(-Math.PI / 2);
+		const snapRingMat = new THREE.MeshBasicMaterial({ color: 0x3ddc97, transparent: true, opacity: 0.95, depthTest: false, depthWrite: false });
+		const snapRing = new THREE.Mesh(snapRingGeo, snapRingMat);
+		snapRing.name = 'snapRing';
+		snapRing.renderOrder = 12;
+		snapRing.visible = false;
+		scene.add(snapRing);
+
+		// ---------- 吸附 ----------
+		// 绘制时默认开启两种吸附：道路端点（折线的每个折点、曲线的起终点）与道路中线。
+		// 阈值按屏幕像素判定，缩放后手感一致；端点优先于中线。
+		const SNAP_ENDPOINT_PX = 14;
+		const SNAP_CENTER_PX = 10;
+		const SNAP_COLOR_ENDPOINT = 0x3ddc97;
+		const SNAP_COLOR_CENTER = 0xffb020;
+		// 提示圈缩放系数：外径 2.4 × 0.013 ≈ 屏幕上 45px 直径（55° FOV 下）
+		const SNAP_RING_SCALE = 0.013;
+		const snap = { endpoints: [], centerlines: [] };
+		const projected = new THREE.Vector3();
+
+		// 世界坐标点投到屏幕，返回与当前指针的像素距离（落在相机后方时视为不可见）
+		function screenDistance(point) {
+			projected.copy(point).project(camera);
+			if (projected.z > 1) return Infinity;
+			const w = renderer.domElement.clientWidth;
+			const h = renderer.domElement.clientHeight;
+			const dx = (projected.x - pointerNDC.x) * 0.5 * w;
+			const dy = (projected.y - pointerNDC.y) * 0.5 * h;
+			return Math.hypot(dx, dy);
+		}
+
+		// 点到折线段的最近点（在 y = 0 平面内做正交投影）
+		function closestOnSegment(point, a, b) {
+			const abx = b.x - a.x;
+			const abz = b.z - a.z;
+			const len2 = abx * abx + abz * abz;
+			const t = len2 > 1e-9 ? THREE.MathUtils.clamp(((point.x - a.x) * abx + (point.z - a.z) * abz) / len2, 0, 1) : 0;
+			return new THREE.Vector3(a.x + abx * t, 0, a.z + abz * t);
+		}
+
+		// 吸附候选直接取自当前 roadData，重建道路时同步刷新：
+		// 端点 = 折线折点（路段连接处）/ 曲线起终点；中线 = 折线或贝塞尔采样后的折线
+		function buildSnapTargets() {
+			snap.endpoints = [];
+			snap.centerlines = [];
+			(roadData.segments || []).forEach(segment => {
+				const lineType = segment.lineType === 'curve' ? 'curve' : 'line';
+				const points = lineType === 'curve' ? road.sampleCurve(segment) : road.normalizePoints(segment);
+				if (!points || points.length < 2) return;
+				const path = points.map(p => new THREE.Vector3(p[0], 0, p[1]));
+				snap.centerlines.push(path);
+				if (lineType === 'curve') snap.endpoints.push(path[0], path[path.length - 1]);
+				else path.forEach(p => snap.endpoints.push(p));
+			});
+		}
+
+		// 返回 { point, kind }：kind 为 endpoint / center / null（未吸附）
+		function snapPoint(raw) {
+			let best = null;
+			let bestDist = SNAP_ENDPOINT_PX;
+			snap.endpoints.forEach(p => {
+				const d = screenDistance(p);
+				if (d < bestDist) { bestDist = d; best = p; }
+			});
+			if (best) return { point: best.clone(), kind: 'endpoint' };
+
+			let center = null;
+			let centerDist = SNAP_CENTER_PX;
+			snap.centerlines.forEach(path => {
+				for (let i = 0; i + 1 < path.length; i++) {
+					const c = closestOnSegment(raw, path[i], path[i + 1]);
+					const d = screenDistance(c);
+					if (d < centerDist) { centerDist = d; center = c; }
+				}
+			});
+			if (center) return { point: center, kind: 'center' };
+
+			return { point: raw.clone(), kind: null };
+		}
+
+		// 提示圈跟随吸附点显示：端点绿、中线黄；未绘制或未吸附时隐藏
+		function updateSnapRing(hit) {
+			if (!draw.active || !hit || !hit.kind) {
+				snapRing.visible = false;
+				return;
+			}
+			snapRing.visible = true;
+			snapRing.position.copy(hit.point);
+			const scale = camera.position.distanceTo(hit.point) * SNAP_RING_SCALE;
+			snapRing.scale.setScalar(Math.max(scale, 0.35));
+			snapRingMat.color.set(hit.kind === 'endpoint' ? SNAP_COLOR_ENDPOINT : SNAP_COLOR_CENTER);
+		}
+
+		function pickGround(event) {
+			const rect = renderer.domElement.getBoundingClientRect();
+			pointerNDC.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+			pointerNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+			raycaster.setFromCamera(pointerNDC, camera);
+			const hit = raycaster.ray.intersectPlane(drawPlane, new THREE.Vector3());
+			return hit && Number.isFinite(hit.x) ? hit : null;
+		}
+
+		// 二次贝塞尔采样，与道路组件的曲线结构一致（起点 / 控制点 / 终点）
+		function appendBezier(out, p0, c, p1, seg = 40) {
+			for (let i = out.length ? 1 : 0; i <= seg; i++) {
+				const t = i / seg;
+				const u = 1 - t;
+				out.push(new THREE.Vector3(
+					u * u * p0.x + 2 * u * t * c.x + t * t * p1.x, 0,
+					u * u * p0.z + 2 * u * t * c.z + t * t * p1.z
+				));
+			}
+			return out;
+		}
+
+		// 预览中心线：直线为 锚点 → 光标；曲线为 起点 + 控制点 → 光标 的二次贝塞尔
+		function previewPath(cursor) {
+			const pts = draw.points;
+			const out = [];
+			if (!pts.length) return out;
+			out.push(pts[0].clone());
+			if (!cursor) return out;
+			if (draw.structure === 'curve' && pts.length >= 2) appendBezier(out, pts[0], pts[1], cursor);
+			else out.push(cursor.clone());
+			return out;
+		}
+
+		function clearPreview() {
+			previewGroup.traverse(obj => {
+				if (obj.geometry) obj.geometry.dispose();
+			});
+			previewGroup.clear();
+		}
+
+		// 道路提示组件按需创建：首次绘制时才实例化，避免页面初始化就编译一套材质
+		function ensurePreviewRoad() {
+			if (previewRoad) return;
+			previewRoad = new RoadGenerator({ roadData: { segments: [] }, laneLine: laneLineOptions });
+			previewRoad.group.name = 'drawRoadPreview';
+			previewRoad.group.visible = false;
+			// 抬升一点点：提示路面与已有路面共面时会 z-fighting 闪烁
+			previewRoad.group.position.y = 0.03;
+			scene.add(previewRoad.group);
+			previewOutline = new THREE.Group();
+			previewOutline.name = 'drawRoadPreviewOutline';
+			scene.add(previewOutline);
+		}
+
+		function hideRoadPreview() {
+			if (previewRoad) previewRoad.group.visible = false;
+			if (previewOutline) previewOutline.visible = false;
+		}
+
+		// 待生成的那一段：直线为 锚点 → 光标，曲线为 起点 + 控制点 → 光标
+		// 返回 null 表示光标还停在锚点上（刚落完点），此时不显示道路提示
+		function pendingSegment(cursor) {
+			const pts = draw.points;
+			if (!cursor || !pts.length) return null;
+			// 曲线模式下 pts[1] 是控制点，不是这一段的位置基准，统一用起点做「光标还没离开」判定
+			if (pts[0].distanceTo(cursor) < 0.1) return null;
+			const xz = p => [+p.x.toFixed(2), +p.z.toFixed(2)];
+			if (draw.structure === 'curve' && pts.length >= 2) {
+				return {
+					id: 'preview',
+					type: draw.type,
+					lineType: 'curve',
+					start: xz(pts[0]),
+					control: xz(pts[1]),
+					end: xz(cursor)
+				};
+			}
+			// 直线模式 pts 只保留当前锚点，直接取 pts[0]
+			return { id: 'preview', type: draw.type, lineType: 'line', points: [xz(pts[0]), xz(cursor)] };
+		}
+
+		// 蓝色描边：只取铺装（沥青 / 人行道）网格的棱线，车道线、斑马线等涂料面片跳过
+		// （addPaintMesh 会给涂料设 renderOrder，这里用它区分），否则每块涂料都会被描成蓝框。
+		// 关掉深度测试，蓝边始终压在路面上，不会与共面的顶面互相闪面。
+		function buildPreviewOutline() {
+			previewOutline.traverse(obj => {
+				if (obj.geometry) obj.geometry.dispose();
+			});
+			previewOutline.clear();
+			previewRoad.group.traverse(obj => {
+				if (!obj.isMesh || !obj.geometry || obj.renderOrder > 0) return;
+				const edges = new THREE.EdgesGeometry(obj.geometry, OUTLINE_ANGLE);
+				const count = edges.attributes.position ? edges.attributes.position.count : 0;
+				if (!count) {
+					edges.dispose();
+					return;
+				}
+				const line = new THREE.LineSegments(edges, outlineMat);
+				line.matrixAutoUpdate = false;
+				line.matrix.copy(obj.matrixWorld);
+				line.renderOrder = 30;
+				previewOutline.add(line);
+			});
+			previewOutline.visible = true;
+		}
+
+		// 实时重建道路提示：把待生成的这一段单独喂给道路组件，得到真实路面 + 蓝边
+		function refreshRoadPreview(cursor) {
+			const seg = pendingSegment(cursor);
+			if (!seg) {
+				hideRoadPreview();
+				return;
+			}
+			ensurePreviewRoad();
+			previewRoad.update({
+				roadData: {
+					segments: [seg],
+					roadStyles: roadData.roadStyles || {},
+					laneWidth: roadData.laneWidth
+				},
+				// 标线样式跟随面板：预览必须和真正落地的道路长得一样
+				laneLine: laneLineOptions
+			});
+			previewRoad.group.visible = true;
+			previewRoad.group.updateMatrixWorld(true);
+			buildPreviewOutline();
+		}
+
+		// 指针移动只记录最新光标，真正的预览重建放到渲染循环里做（每帧最多一次），
+		// 避免高频 pointermove 反复触发道路生成
+		let previewCursor = null;
+		let previewDirty = false;
+
+		function queuePreview(cursor) {
+			previewCursor = cursor ? cursor.clone() : null;
+			previewDirty = true;
+		}
+
+		function flushPreview() {
+			if (!previewDirty) return;
+			previewDirty = false;
+			updatePreview(previewCursor);
+		}
+
+		function updatePreview(cursor) {
+			// 直接调用时同步队列，避免下一帧又用旧光标重建一次
+			previewCursor = cursor ? cursor.clone() : null;
+			previewDirty = false;
+			clearPreview();
+			if (!draw.active) {
+				hideRoadPreview();
+				return;
+			}
+
+			const path = previewPath(cursor);
+			if (path.length >= 2) {
+				const geo = new THREE.BufferGeometry().setFromPoints(path);
+				const line = new THREE.Line(geo, previewLineMat);
+				line.renderOrder = 10;
+				previewGroup.add(line);
+			}
+			if (draw.points.length) {
+				const geo = new THREE.BufferGeometry().setFromPoints(draw.points);
+				const dots = new THREE.Points(geo, previewPointMat);
+				dots.renderOrder = 11;
+				previewGroup.add(dots);
+			}
+			refreshRoadPreview(cursor);
+		}
+
+		// ---------- UI ----------
+		const el = id => document.getElementById(id);
+		const hint = text => { el('hint').textContent = text; };
+		const HINT_IDLE = '鼠标左键旋转 · 滚轮缩放 · 右键平移';
+
+		function setButtons() {
+			el('startDraw').disabled = draw.active;
+			el('endDraw').disabled = !draw.active;
+			container.classList.toggle('drawing', draw.active);
+		}
+
+		function structureHint() {
+			return draw.structure === 'curve'
+				? '曲线绘制：点击 起点 → 控制点 → 终点 生成一段曲线，终点自动接续为下一段起点'
+				: '直线绘制：点击落点即生成道路，继续点击延伸折线';
+		}
+
+		function startDrawing() {
+			if (draw.active) return;
+			draw.active = true;
+			draw.points = [];
+			draw.segment = null;
+			draw.created = 0;
+			updateSnapRing(null);
+			updatePreview(null);
+			setButtons();
+			hint(structureHint() + ' · 右键结束绘制');
+		}
+
+		function nextSegmentId() {
+			segmentSeq += 1;
+			return 'draw_' + segmentSeq;
+		}
+
+		// 落一个点，落完立即生成道路（不再等「结束绘制」一次性提交）：
+		//   直线 —— 第 1 点只做锚点，之后每点一次就生成 / 延伸一条折线路段；
+		//   曲线 —— 第 1 点是起点、第 2 点是控制点、第 3 点生成一段曲线，
+		//           终点自动接续为下一段曲线的起点，可以连续画出一条样条路。
+		function addDrawPoint(point) {
+			const xz = p => [+p.x.toFixed(2), +p.z.toFixed(2)];
+			const last = draw.points[draw.points.length - 1];
+			if (last && last.distanceTo(point) < 0.5) return;
+
+			if (draw.structure === 'line') {
+				if (!draw.points.length) {
+					draw.points.push(point);
+					return;
+				}
+				if (!draw.segment) {
+					draw.segment = { id: nextSegmentId(), type: draw.type, lineType: 'line', points: [xz(draw.points[0]), xz(point)] };
+					roadData.segments.push(draw.segment);
+					draw.created += 1;
+				} else {
+					draw.segment.points.push(xz(point));
+				}
+				draw.points[0] = point;
+			} else {
+				if (draw.points.length < 2) {
+					draw.points.push(point);
+					return;
+				}
+				roadData.segments.push({
+					id: nextSegmentId(),
+					type: draw.type,
+					lineType: 'curve',
+					start: xz(draw.points[0]),
+					control: xz(draw.points[1]),
+					end: xz(point)
+				});
+				draw.created += 1;
+				draw.points = [point];
+			}
+			rebuild();
+			renderDataPanel();
+		}
+
+		function endDrawing() {
+			if (!draw.active) return;
+			const added = draw.created;
+			draw.active = false;
+			draw.points = [];
+			draw.segment = null;
+			draw.created = 0;
+			clearPreview();
+			hideRoadPreview();
+			updateSnapRing(null);
+			setButtons();
+			hint(added ? '已生成 ' + added + ' 条路段 · ' + HINT_IDLE : '未生成路段（点数不足） · ' + HINT_IDLE);
+			window.setTimeout(() => { if (!draw.active) hint(HINT_IDLE); }, 2500);
+		}
+
+		// 结束/取消绘制时统一收尾：清空待落点与进行中的折线，收起提示圈与道路提示
+		function resetDrawSession() {
+			draw.active = false;
+			draw.points = [];
+			draw.segment = null;
+			draw.created = 0;
+			clearPreview();
+			hideRoadPreview();
+			updateSnapRing(null);
+			setButtons();
+		}
+
+		// 绘制内容切换：显示对应组件的配置区块，并取消进行中的绘制
+		function applyTool() {
+			draw.tool = el('drawTool').value;
+			document.querySelectorAll('#panel [data-tool]').forEach(node => {
+				node.style.display = node.dataset.tool === draw.tool ? '' : 'none';
+			});
+			if (draw.active) resetDrawSession();
+			hint(HINT_IDLE);
+		}
+
+		el('drawTool').addEventListener('change', applyTool);
+
+		el('roadType').addEventListener('change', () => {
+			draw.type = el('roadType').value;
+		});
+
+		el('roadStructure').addEventListener('change', () => {
+			draw.structure = el('roadStructure').value;
+			// 结构改变后已放置的点不再匹配新的点序规则，直接清空重画
+			if (draw.active) {
+				draw.points = [];
+				draw.segment = null;
+				updatePreview(null);
+				updateSnapRing(null);
+				hint(structureHint() + ' · 右键结束绘制');
+			}
+		});
+
+		el('startDraw').addEventListener('click', startDrawing);
+		el('endDraw').addEventListener('click', endDrawing);
+
+		// 标线样式绑定
+		const bindRange = (id, valId, key) => {
+			el(id).addEventListener('input', () => {
+				const v = parseFloat(el(id).value);
+				laneLineOptions[key] = v;
+				el(valId).textContent = v;
+				rebuild();
+			});
+		};
+
+		bindRange('lineWidth', 'lineWidthVal', 'width');
+		bindRange('dashLength', 'dashLengthVal', 'dashLength');
+		bindRange('gapLength', 'gapLengthVal', 'gapLength');
+
+		el('lineColor').addEventListener('input', () => {
+			laneLineOptions.color = el('lineColor').value;
+			rebuild();
+		});
+
+		el('lineStyle').addEventListener('change', () => {
+			laneLineOptions.style = el('lineStyle').value;
+			rebuild();
+		});
+
+		el('showEdge').addEventListener('change', () => {
+			laneLineOptions.edge = el('showEdge').checked;
+			rebuild();
+		});
+
+		el('reset').addEventListener('click', () => {
+			Object.assign(laneLineOptions, {
+				color: '#e8e6de',
+				width: 0.25,
+				style: 'dashed',
+				dashLength: 4,
+				gapLength: 4,
+				edge: true,
+				edgeStyle: 'solid',
+				edgeDouble: false,
+				edgeSpacing: 0.55
+			});
+
+			el('lineWidth').value = 0.25;
+			el('lineWidthVal').textContent = 0.25;
+			el('lineColor').value = '#e8e6de';
+			el('lineStyle').value = 'dashed';
+			el('dashLength').value = 4;
+			el('dashLengthVal').textContent = 4;
+			el('gapLength').value = 4;
+			el('gapLengthVal').textContent = 4;
+			el('showEdge').checked = true;
+			rebuild();
+		});
+
+		// 左下角数据结构树：对象/数组可折叠，叶子按类型着色
+		const dataTree = el('dataTree');
+
+		function treeRow(value, key, depth) {
+			const leaf = value === null || typeof value !== 'object';
+			if (leaf) {
+				const row = document.createElement('div');
+				row.className = 'tree-row';
+				row.style.paddingLeft = depth * 12 + 'px';
+				if (key !== null) {
+					const k = document.createElement('span');
+					k.className = 'tree-key';
+					k.textContent = key + ': ';
+					row.appendChild(k);
+				}
+				const v = document.createElement('span');
+				v.className = 'tree-val ' + typeof value;
+				v.textContent = typeof value === 'string' ? '"' + value + '"' : String(value);
+				row.appendChild(v);
+				return row;
+			}
+
+			const isArr = Array.isArray(value);
+			const entries = isArr ? value.map((item, i) => [i, item]) : Object.entries(value);
+			const box = document.createElement('details');
+			box.className = 'tree-row';
+			box.open = depth < 3;
+
+			const head = document.createElement('summary');
+			head.style.paddingLeft = depth * 12 + 'px';
+			if (key !== null) {
+				const k = document.createElement('span');
+				k.className = 'tree-key';
+				k.textContent = key + ': ';
+				head.appendChild(k);
+			}
+			const tag = document.createElement('span');
+			tag.className = 'tree-tag';
+			tag.textContent = (isArr ? '[' + entries.length + ']' : '{' + entries.length + '}');
+			head.appendChild(tag);
+			box.appendChild(head);
+			entries.forEach(([ck, cv]) => box.appendChild(treeRow(cv, ck, depth + 1)));
+			return box;
+		}
+
+		function renderDataPanel() {
+			dataTree.textContent = '';
+			dataTree.appendChild(treeRow(roadData, null, 0));
+		}
+
+		// ---------- 指针交互 ----------
+		// 左键拖拽交给 OrbitControls 旋转视角，右键拖拽是平移；
+		// 只有按下与抬起位移很小（且时长很短）才视为「点击」，避免旋转视角时误落点。
+		let press = null;
+		const canvas = renderer.domElement;
+
+		canvas.addEventListener('pointerdown', event => {
+			if (event.button !== 0 && event.button !== 2) return;
+			press = { button: event.button, x: event.clientX, y: event.clientY, time: performance.now() };
+		});
+
+		canvas.addEventListener('pointerup', event => {
+			if (event.button !== 0 && event.button !== 2) return;
+			const p = press;
+			press = null;
+			if (!p || p.button !== event.button) return;
+			const moved = Math.hypot(event.clientX - p.x, event.clientY - p.y);
+
+			// 右键：绘制中原地右键（而不是右键拖拽平移）就结束绘制
+			if (event.button === 2) {
+				if (draw.active && moved <= 5) endDrawing();
+				return;
+			}
+
+			if (!draw.active) return;
+			if (moved > 5 || performance.now() - p.time > 800) return;
+
+			const raw = pickGround(event);
+			if (!raw) return;
+			const snapped = snapPoint(raw);
+			updateSnapRing(snapped);
+			addDrawPoint(snapped.point);
+			queuePreview(snapped.point);
+		});
+
+		// 绘制中屏蔽右键菜单，否则每次右键结束绘制都会弹出系统菜单
+		canvas.addEventListener('contextmenu', event => {
+			if (draw.active) event.preventDefault();
+		});
+
+		canvas.addEventListener('pointermove', event => {
+			if (!draw.active) return;
+			const raw = pickGround(event);
+			const snapped = raw ? snapPoint(raw) : null;
+			updateSnapRing(snapped);
+			queuePreview(snapped ? snapped.point : null);
+		});
+
+		// 指针离开画布：收起提示圈与跟随点，已放置的点仍保留预览
+		canvas.addEventListener('pointerleave', () => {
+			if (!draw.active) return;
+			updateSnapRing(null);
+			queuePreview(null);
+		});
+
+		window.addEventListener('resize', () => {
+			const w = container.clientWidth;
+			const h = container.clientHeight;
+			camera.aspect = w / h;
+			camera.updateProjectionMatrix();
+			renderer.setSize(w, h);
+		});
+
+		// ---------- 初始化 ----------
+		const examples = createRoadExamples();
+		const exampleSelect = el('example');
+		examples.forEach((ex, i) => {
+			const opt = document.createElement('option');
+			opt.value = i;
+			opt.textContent = ex.name;
+			exampleSelect.appendChild(opt);
+		});
+
+		function loadExample(index) {
+			// 深拷贝：绘制会往 roadData.segments 里追加，不能污染示例数据
+			roadData = cloneRoadData(examples[index].data);
+			if (draw.active) resetDrawSession();
+			rebuild();
+			fitCamera(roadData);
+			renderDataPanel();
+		}
+
+		exampleSelect.addEventListener('change', () => loadExample(+exampleSelect.value));
+
+		applyTool();
+		setButtons();
+		loadExample(0);
+		await renderer.init();
+
+		renderer.setAnimationLoop(() => {
+			controls.update();
+			// 预览按帧节流：本帧有新的光标位置才重建道路提示
+			flushPreview();
+			renderer.render(scene, camera);
+		});
+	</script>
+</body>
+</html>

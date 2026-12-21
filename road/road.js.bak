@@ -1,0 +1,2050 @@
+import * as THREE from 'three/webgpu';
+import { color as tslColor, float, vec3, mix, smoothstep, fract, fwidth, mx_noise_float, mx_fractal_noise_float, positionWorld, normalWorld, uv } from 'three/tsl';
+
+// 混凝土伸缩缝周期（米），与 roadPlotBuilder 保持一致
+const CONCRETE_JOINT_PERIOD = 1.2;
+
+// 斑马线参数（参考图1 红色标注）：条纹与行车方向平行（长轴沿行车方向铺满斑马线深度），
+// 沿路宽方向均匀重复：条纹周期 1.2m、半宽 0.3m（白条 0.6m + 间隙 0.6m），
+// 沿行车方向总深度 4.2m，与路口沥青面留出 CROSSWALK_GAP。
+const CROSSWALK_STRIPE_PERIOD = 1.2;
+const CROSSWALK_STRIPE_HALF = 0.3;
+const CROSSWALK_LENGTH = 4.2;
+// 斑马线与路口沥青面之间的让距（米）
+const CROSSWALK_GAP = 0.6;
+// 斑马线涂料颜色（参照图的暖白）
+const CROSSWALK_COLOR = '#dedbd1';
+
+// 折线拐点 / 端点相接道路的最小夹角正弦值（约 8.6°）：低于该值时按「连续直线段」处理。
+// 原因：转角裁剪用 getCrossBandRange 求解，其分母 k = dirA · perpB ≈ sin(夹角)，
+// 夹角趋近 0 时裁剪区间被放大到远超路段长度，整段人行道被裁掉、车道线被截断；
+// 转角圆角的控制点（两条路缘延长线交点）也会被推到 halfW/tan(夹角) 米之外，
+// 生成一条几十米长的悬空弧。夹角大于该值时转角区域才与道路宽度相称，可正常圆角。
+const CHAIN_JOINT_MIN_SIN = 0.15;
+
+// 周期性网格线覆盖（混凝土伸缩缝）：按 period 重复，缝宽 halfWidth 米
+function gridLine(coord, period, halfWidth) {
+	const g = coord.div(period);
+	const d2 = float(0.5).sub(fract(g).sub(0.5).abs());
+	const aa = fwidth(g).max(1e-4);
+	const hw = halfWidth / period;
+	return smoothstep(float(hw).add(aa), float(hw).sub(aa), d2);
+}
+
+// 像素级抗锯齿的实心细带：|coord| < halfWidth 处为 1，边缘过渡宽度随 fwidth 自适应，
+// 细车道线在远处也不会闪烁（与 city.html 的 lineAA 同一做法）
+function lineAA(coord, halfWidth) {
+	const aa = fwidth(coord).max(0.0001);
+	return smoothstep(float(halfWidth).add(aa), float(halfWidth).sub(aa), coord.abs());
+}
+
+// 车道线默认样式（全局兜底）：细白标线（约 0.25m），边线默认是单条白色实线；
+// edgeDouble 置为 true 时才会沿路缘画第二条平行线
+const DEFAULT_LANE_LINE = {
+	width: 0.25,
+	color: '#ffffff',
+	style: 'dashed', // solid | dashed | double
+	dashLength: 4,
+	gapLength: 4,
+	edge: true,
+	edgeColor: null,
+	edgeWidth: null,
+	edgeStyle: 'solid',
+	edgeDouble: false,
+	edgeSpacing: 0.55
+};
+
+// 道路类型默认值：车道数 + 单车道宽度
+const DEFAULT_ROAD_TYPE = {
+	twoRoad: { laneCount: 2, laneWidth: 5 },
+	fourRoad: { laneCount: 4, laneWidth: 5 }
+};
+
+/**
+ * 道路生成组件
+ * 结构上对齐 fork.js 的传送线：主路面对应"平面(surface)"，左右人行道对应"挡板(dangban)"。
+ * 输入数据为 road.json：segments（中心线 start/end 的 xz 坐标）+ roadStyles（道路类型样式）。
+ */
+export class RoadGenerator {
+	constructor(options = {}) {
+		this.roadData = options.roadData || { segments: [], roadStyles: {} };
+		this.laneLine = Object.assign({
+			width: DEFAULT_LANE_LINE.width,
+			color: null,
+			style: DEFAULT_LANE_LINE.style,
+			dashLength: DEFAULT_LANE_LINE.dashLength,
+			gapLength: DEFAULT_LANE_LINE.gapLength,
+			edge: DEFAULT_LANE_LINE.edge,
+			edgeColor: null,
+			edgeWidth: null,
+			edgeStyle: DEFAULT_LANE_LINE.edgeStyle,
+			edgeDouble: DEFAULT_LANE_LINE.edgeDouble,
+			edgeSpacing: DEFAULT_LANE_LINE.edgeSpacing
+		}, options.laneLine || {});
+		this.sidewalkWidth = options.sidewalkWidth ?? 4;
+		this.sidewalkHeight = options.sidewalkHeight ?? 0.2;
+		this.carriagewayThickness = options.carriagewayThickness ?? 0.25;
+		this.laneLineHeight = options.laneLineHeight ?? 0.02;
+
+		this.group = new THREE.Group();
+		this.group.name = 'RoadGenerator';
+		this.segments = [];
+		this.materialCache = {};
+
+		this.build();
+	}
+
+	// xz 平面内逆时针旋转 90 度（与 fork.js 一致）
+	rotate90(v) {
+		return new THREE.Vector3(-v.z, 0, v.x);
+	}
+
+	crossXZ(a, b) {
+		return a.x * b.z - a.z * b.x;
+	}
+
+	// 计算 xz 平面内两条直线的交点（与 fork.js 一致）
+	lineIntersect(p1, d1, p2, d2) {
+		const denom = this.crossXZ(d1, d2);
+		if (Math.abs(denom) < 1e-9) return null;
+		const diff = new THREE.Vector3(p2.x - p1.x, 0, p2.z - p1.z);
+		const t = this.crossXZ(diff, d2) / denom;
+		return { x: p1.x + t * d1.x, z: p1.z + t * d1.z };
+	}
+
+	// 直线交点的 Vector3 形式（y = 0），平行时返回 null
+	linePoint(p1, d1, p2, d2) {
+		const p = this.lineIntersect(p1, d1, p2, d2);
+		return p ? new THREE.Vector3(p.x, 0, p.z) : null;
+	}
+
+	// 点沿某条参考方向（origin, dir）的投影长度
+	alongFrom(origin, dir, pt) {
+		return (pt.x - origin.x) * dir.x + (pt.z - origin.z) * dir.z;
+	}
+
+	// 点在本路段上的沿路参数（未夹到 [0, length]）
+	paramOn(seg, pt) {
+		return this.alongFrom(seg.start, seg.dir, pt);
+	}
+
+	// 点在本路段上的侧向偏移（相对中心线，右为正）
+	lateralOn(seg, pt) {
+		return (pt.x - seg.start.x) * seg.perp.x + (pt.z - seg.start.z) * seg.perp.z;
+	}
+
+	// 交点在本路段上的收尾状态：-1 起点、1 终点、0 从中间穿过
+	endSignAt(seg, t, eps = 1e-3) {
+		return t < eps ? -1 : (t > seg.length - eps ? 1 : 0);
+	}
+
+	// 路段上参数 t、侧向偏移 lateral 的点
+	atPoint(seg, t, lateral) {
+		return seg.start.clone()
+			.add(seg.dir.clone().multiplyScalar(t))
+			.add(seg.perp.clone().multiplyScalar(lateral));
+	}
+
+	// 以 P 为原点、沿 seg 侧向偏移 lateral 的点
+	sidePoint(P, seg, lateral) {
+		return P.clone().add(seg.perp.clone().multiplyScalar(lateral));
+	}
+
+	// 铺一块平躺在 xz 平面上的挤出网格：挤出沿局部 +z，绕 x 轴转 90° 立起来
+	addFlatMesh(geo, mat, name, y) {
+		const mesh = new THREE.Mesh(geo, mat);
+		mesh.name = name;
+		mesh.rotation.x = Math.PI / 2;
+		mesh.position.y = y;
+		this.group.add(mesh);
+	}
+
+	// 铺一块平躺的涂料面片：抬高到车道线高度，并按 renderOrder 压在其他涂料之上
+	addPaintMesh(geo, mat, name, order) {
+		const mesh = new THREE.Mesh(geo, mat);
+		mesh.name = name;
+		mesh.position.y = this.laneLineHeight / 2 + 0.01;
+		mesh.renderOrder = order;
+		this.group.add(mesh);
+	}
+
+	// 沿路方向长度 along、横向半宽 half 的矩形四角（顺序与 UV 约定一致）
+	bandCorners(seg, center, along, half) {
+		const d = seg.dir.clone().multiplyScalar(along / 2);
+		const p = seg.perp.clone().multiplyScalar(half);
+		return [
+			center.clone().sub(d).sub(p),
+			center.clone().add(d).sub(p),
+			center.clone().add(d).add(p),
+			center.clone().sub(d).add(p)
+		];
+	}
+
+	// 四边形面片：四角 + 米制 UV（u 沿行车方向、v 沿路宽）
+	createQuadGeometry(corners, uv) {
+		const geo = new THREE.BufferGeometry();
+		geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(
+			corners.flatMap(c => [c.x, 0, c.z])
+		), 3));
+		geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uv), 2));
+		geo.setIndex([0, 1, 2, 0, 2, 3]);
+		geo.computeVertexNormals();
+		return geo;
+	}
+
+	// 车道线 / 斑马线涂料材质：几何只提供「沿路 u / 沿路宽 v」的米制 UV，
+	// 线宽、双线、虚线断口、边缘抗锯齿、磨损噪点全部在 TSL 节点里生成，
+	// 不再用逐段 BoxGeometry 拼接（与 city.html 的 createRoadMaterial 同一范式）。
+	createPaintMaterial(color, style, width, dashLength, gapLength) {
+		const key = `paint_${color}_${style}_${width}_${dashLength}_${gapLength}`;
+		if (this.materialCache[key]) return this.materialCache[key];
+
+		const mat = new THREE.MeshStandardNodeMaterial({
+			metalness: 0,
+			roughness: 0.62,
+			transparent: true,
+			depthWrite: false,
+			side: THREE.DoubleSide
+		});
+
+		const coords = uv();
+		const across = coords.y;
+
+		// 横向线宽：单线一条带；双线在带内并排两条细线，间距与直线段保持一致
+		let mask;
+		if (style === 'double') {
+			const singleW = width * 0.4;
+			const off = width * 0.7;
+			mask = lineAA(across.sub(off), singleW / 2).max(lineAA(across.add(off), singleW / 2));
+		} else {
+			mask = lineAA(across, width / 2);
+		}
+
+		// 纵向虚线：按「实线段 + 间隙」周期切分，断口同样做像素级抗锯齿
+		if (style === 'dashed') {
+			const period = Math.max(dashLength + gapLength, 1e-3);
+			const phase = fract(coords.x.div(period)).mul(period);
+			const aa = fwidth(coords.x).max(1e-4);
+			mask = mask.mul(smoothstep(float(dashLength).add(aa), float(dashLength).sub(aa), phase));
+		}
+
+		// 涂料磨损：世界空间噪点，磨损处略微变薄、半透明，避免纯色塑料感
+		const world = positionWorld;
+		const wear = mx_noise_float(world.mul(6)).mul(0.5).add(0.5);
+		const grain = mx_noise_float(world.mul(30)).mul(0.5).add(0.5);
+		mat.colorNode = tslColor(color).mul(wear.mul(0.12).add(grain.mul(0.05)).add(0.86));
+		mat.opacityNode = mask.mul(smoothstep(0.22, 0.6, wear).mul(0.25).add(0.75));
+
+		this.materialCache[key] = mat;
+		return mat;
+	}
+
+	// 斑马线材质：u 沿行车方向、v 沿路宽（与 drawPaintLine 的 UV 约定一致），
+	// 条纹沿 v 均匀重复、长轴沿 u 铺满斑马线深度，即参考图1 的排列：
+	// 白条与行车方向平行、横向等宽等距，路宽方向左右对称。
+	// 条带几何本身就贴合车行道宽度，抗锯齿由 gridLine 的 fwidth 自适应完成。
+	createCrosswalkMaterial() {
+		if (this.materialCache.crosswalk) return this.materialCache.crosswalk;
+
+		const mat = new THREE.MeshStandardNodeMaterial({
+			metalness: 0,
+			roughness: 0.62,
+			transparent: true,
+			depthWrite: false,
+			side: THREE.DoubleSide
+		});
+
+		const coords = uv();
+		// 条纹中心落在 0 / ±1.2 / ±2.4 … 处（v 以车行道中心为 0），
+		// 两侧天然对称，最外一条白条距路缘半个周期，不会出现被裁掉一半的残条
+		const stripes = gridLine(coords.y, CROSSWALK_STRIPE_PERIOD, CROSSWALK_STRIPE_HALF);
+
+		const world = positionWorld;
+		const wear = mx_noise_float(world.mul(5)).mul(0.5).add(0.5);
+		const grain = mx_noise_float(world.mul(30)).mul(0.5).add(0.5);
+		mat.colorNode = tslColor(CROSSWALK_COLOR).mul(grain.mul(0.05).add(wear.mul(0.03)).add(0.93));
+		mat.opacityNode = stripes;
+
+		this.materialCache.crosswalk = mat;
+		return mat;
+	}
+
+	// 沥青路面材质（对齐 roadPlotBuilder.createAsphaltMaterial / createJunctionMaterial）：
+	// 世界空间程序化噪声，无贴图依赖，任意多边形挤出几何都能跨网格连续无缝。
+	// 低频修补斑块 + 中频摊铺纹理 + 高频骨料颗粒 + 湿滑暗斑。
+	createAsphaltMaterial() {
+		if (this.materialCache.asphalt) return this.materialCache.asphalt;
+
+		const mat = new THREE.MeshStandardNodeMaterial({
+			metalness: 0.02,
+			roughness: 0.93
+		});
+
+		const world = positionWorld;
+
+		const blotch = mx_fractal_noise_float(world.mul(0.25), 3).mul(0.5).add(0.5);
+		const base = mix(tslColor('#24262b'), tslColor('#3b3f46'), blotch);
+		const grit = mx_noise_float(world.mul(9)).mul(0.5).add(0.5);
+		const gritFine = mx_noise_float(world.mul(26)).mul(0.5).add(0.5);
+		const asphalt = base.mul(grit.mul(0.16).add(gritFine.mul(0.06)).add(0.9));
+		// 湿滑暗斑：低频噪声取高值区域压暗并降低粗糙度
+		const wet = smoothstep(0.74, 0.96, mx_fractal_noise_float(world.mul(0.12), 2).mul(0.5).add(0.5));
+
+		mat.colorNode = mix(asphalt, asphalt.mul(0.55), wet);
+		mat.roughnessNode = mix(float(0.93), float(0.34), wet);
+
+		this.materialCache.asphalt = mat;
+		return mat;
+	}
+
+	// 混凝土人行道材质（对齐 roadPlotBuilder.createConcreteMaterial / createCurbMaterial）：
+	// 顶面是带双向伸缩缝的混凝土铺装，侧壁（挤出侧面）按法线朝向切换为路缘石石头颗粒噪点。
+	// UV 已在 createShapeGeometry 中改写为「沿路 / 沿路宽」的米制坐标，
+	// 因此伸缩缝随道路走向对齐，斜交路段也不会被世界坐标割裂。
+	createSidewalkMaterial() {
+		if (this.materialCache.sidewalk) return this.materialCache.sidewalk;
+
+		const mat = new THREE.MeshStandardNodeMaterial({
+			metalness: 0,
+			roughness: 0.9,
+			side: THREE.DoubleSide
+		});
+
+		const coords = uv();
+		const joints = gridLine(coords.x, CONCRETE_JOINT_PERIOD, 0.02).max(
+			gridLine(coords.y, CONCRETE_JOINT_PERIOD, 0.02)
+		);
+		const speckle = mx_noise_float(vec3(coords.x, coords.y, 0).mul(14)).mul(0.5).add(0.5);
+		const grain = mx_noise_float(vec3(coords.x, coords.y, 0).mul(38)).mul(0.5).add(0.5);
+		// 铺装色按参考图压深一档：中深灰的混凝土板，板缝处再压暗，方格清晰可见
+		const concrete = tslColor('#96948e')
+			.mul(speckle.mul(0.14).add(grain.mul(0.06)).add(0.82))
+			.mul(joints.mul(-0.32).add(1));
+
+		// 路缘石：世界空间石头颗粒噪点
+		const world = positionWorld;
+		const stoneSpeckle = mx_noise_float(world.mul(16)).mul(0.5).add(0.5);
+		const stoneGrain = mx_noise_float(world.mul(42)).mul(0.5).add(0.5);
+		const stone = tslColor('#9c9a94').mul(stoneSpeckle.mul(0.2).add(stoneGrain.mul(0.08)).add(0.78));
+
+		// 法线朝上 = 铺装顶面（混凝土），法线水平 = 侧壁（路缘石）
+		const flat = smoothstep(0.75, 0.95, normalWorld.y.abs());
+
+		mat.colorNode = mix(stone, concrete, flat);
+		mat.roughnessNode = mix(float(0.82), float(0.9), flat);
+
+		this.materialCache.sidewalk = mat;
+		return mat;
+	}
+
+	build() {
+		this.group.traverse(obj => {
+			if (obj.geometry) obj.geometry.dispose();
+		});
+		this.group.clear();
+		// 节点材质会编译着色器，重建时复用缓存，避免拖动参数时反复编译
+		this.segments = [];
+		this.chainJoints = [];
+		// 已铺补角件的登记表必须每次重建时清空：它只用于同一次生成内部去重，
+		// 若跨次重建保留，第二次生成的所有补角都会被上一轮的残块判成「已铺过」而整块丢弃，
+		// 表现就是拖动参数后路口补角沥青 / 人行道突然消失、露出背景。
+		this._cwPieces = [];
+		this._swPieces = [];
+		this._swStrips = [];
+
+		this.setData();
+		this.computeIntersections();
+		this.computeChainJoints();
+		this.computeCrosswalkRanges();
+		this.createCarriageways();
+		this.createCarriagewayCorners();
+		this.createSidewalks();
+		this.createSidewalkCorners();
+		this.createCrosswalks();
+		this.createLaneLines();
+		this.createLaneConnections();
+	}
+
+	setData() {
+		const segmentsData = this.roadData.segments || [];
+		const roadStyles = this.roadData.roadStyles || {};
+		// 全局单车道宽度：两种道路（两车道/四车道）共用同一参数，道路类型只决定车道数
+		const globalLaneWidth = Number(this.roadData.laneWidth) > 0 ? Number(this.roadData.laneWidth) : null;
+
+		// 新结构：每条路段用 points 折线描述（2 个点即直线段，更多点即折线）。
+		// 折线按相邻点对拆成若干直线子段，共享同一 chainId，几何算法仍按直线段处理。
+		const segments = [];
+		segmentsData.forEach(item => {
+			const points = this.normalizePoints(item);
+			if (points.length < 2) return;
+
+			const typeDefault = DEFAULT_ROAD_TYPE[item.type] || DEFAULT_ROAD_TYPE.twoRoad;
+			const typeStyle = roadStyles[item.type] || {};
+			const laneCount = Number(typeStyle.laneCount) || typeDefault.laneCount;
+			const laneWidth = globalLaneWidth != null
+				? globalLaneWidth
+				: (Number(typeStyle.laneWidth) || typeDefault.laneWidth);
+
+			const carriagewayWidth = laneCount * laneWidth;
+			const totalWidth = carriagewayWidth + this.sidewalkWidth * 2;
+			const halfW = carriagewayWidth / 2;
+
+			// 车道线最终配置优先级：用户自定义 > roadStyles 类型配置 > 全局默认
+			const ll = this.laneLine;
+			const laneLine = {
+				width: ll.width != null ? ll.width : (typeStyle.laneLineWidth != null ? Number(typeStyle.laneLineWidth) : DEFAULT_LANE_LINE.width),
+				color: ll.color || typeStyle.laneColor || DEFAULT_LANE_LINE.color,
+				style: ll.style || typeStyle.laneLineStyle || DEFAULT_LANE_LINE.style,
+				dashLength: ll.dashLength != null ? ll.dashLength : DEFAULT_LANE_LINE.dashLength,
+				gapLength: ll.gapLength != null ? ll.gapLength : DEFAULT_LANE_LINE.gapLength,
+				edge: ll.edge != null ? ll.edge : DEFAULT_LANE_LINE.edge,
+				edgeColor: ll.edgeColor || ll.color || typeStyle.laneColor || DEFAULT_LANE_LINE.color,
+				edgeWidth: ll.edgeWidth != null ? ll.edgeWidth : (ll.width != null ? ll.width : DEFAULT_LANE_LINE.width),
+				edgeStyle: ll.edgeStyle || DEFAULT_LANE_LINE.edgeStyle,
+				edgeDouble: ll.edgeDouble != null ? ll.edgeDouble : DEFAULT_LANE_LINE.edgeDouble,
+				edgeSpacing: ll.edgeSpacing != null ? ll.edgeSpacing : DEFAULT_LANE_LINE.edgeSpacing
+			};
+
+			const partCount = points.length - 1;
+			for (let i = 1; i < points.length; i++) {
+				const start = new THREE.Vector3(points[i - 1][0], 0, points[i - 1][1]);
+				const end = new THREE.Vector3(points[i][0], 0, points[i][1]);
+				const dir = end.clone().sub(start);
+				dir.y = 0;
+				const length = dir.length();
+				if (length <= 1e-9) continue;
+				dir.normalize();
+				const perp = this.rotate90(dir);
+
+				// 主路面四角（顺序 startA/startB/endB/endA，与 fork.js 一致）
+				const polygon = [
+					start.clone().add(perp.clone().multiplyScalar(halfW)),
+					start.clone().add(perp.clone().multiplyScalar(-halfW)),
+					end.clone().add(perp.clone().multiplyScalar(-halfW)),
+					end.clone().add(perp.clone().multiplyScalar(halfW))
+				];
+
+				const seg = {
+					id: item.id,
+					chainId: item.id,
+					part: i - 1,
+					partCount,
+					type: item.type,
+					start, end, dir, perp, length,
+					laneCount, laneWidth,
+					carriagewayWidth, totalWidth, halfW,
+					laneLine, polygon,
+					crosswalkRanges: [],
+					intersections: []
+				};
+				segments.push(seg);
+			}
+		});
+		this.segments = segments;
+	}
+
+	// 把路段的点列规整成 [[x, z], ...]：优先用新结构的 points，兼容旧的 start/end
+	normalizePoints(item) {
+		if (Array.isArray(item.points) && item.points.length >= 2) return item.points;
+		if (Array.isArray(item.start) && Array.isArray(item.end)) return [item.start, item.end];
+		return [];
+	}
+
+	// 枚举所有「两条道路在彼此路段范围内相交」的配对。
+	// 跳过同一折线的相邻子段（共享端点不是路口）与近共线的道路（等价于同一条直线）。
+	// 回调参数：A、B、交点 P（Vector3）、A 上的参数 ta、B 上的参数 tb（均已夹到路段内）。
+	forEachRoadPair(cb) {
+		const eps = 1e-3;
+		for (let i = 0; i < this.segments.length; i++) {
+			for (let j = i + 1; j < this.segments.length; j++) {
+				const A = this.segments[i];
+				const B = this.segments[j];
+				if (this.isChainContinuation(A, B) || this.isNearCollinear(A, B)) continue;
+				const p = this.lineIntersect(A.start, A.dir, B.start, B.dir);
+				if (!p) continue;
+				const ta = this.paramOn(A, p);
+				const tb = this.paramOn(B, p);
+				if (ta < -eps || ta > A.length + eps) continue;
+				if (tb < -eps || tb > B.length + eps) continue;
+				cb(A, B, new THREE.Vector3(p.x, 0, p.z),
+					THREE.MathUtils.clamp(ta, 0, A.length),
+					THREE.MathUtils.clamp(tb, 0, B.length));
+			}
+		}
+	}
+
+	// 遍历两条道路的四种侧向组合，跳过被第三条道路车身占住的象限
+	forEachQuadrant(A, B, P, cb) {
+		[[1, 1], [1, -1], [-1, 1], [-1, -1]].forEach(([sA, sB]) => {
+			if (this.quadrantBlockedByOtherRoad(A, B, P, sA, sB)) return;
+			cb(sA, sB);
+		});
+	}
+
+	computeIntersections() {
+		this.forEachRoadPair((A, B, point, ta, tb) => {
+			A.intersections.push({ point, t: ta, crossRoad: B });
+			B.intersections.push({ point, t: tb, crossRoad: A });
+		});
+		this.segments.forEach(seg => seg.intersections.sort((x, y) => x.t - y.t));
+	}
+
+	// 两条道路方向是否几乎共线：方向叉积即夹角正弦，小于阈值时视为同一条直线。
+	// 这类「路口」的转角裁剪分母 k ≈ 0，裁剪区间会被放大到覆盖整条路段，
+	// 表现为单侧人行道被完全裁掉、车道线被截断或沿切线无限延长，
+	// 因此直接按连续直线段处理，不生成路口裁剪与转角件。
+	isNearCollinear(A, B) {
+		const sin = A.dir.x * B.dir.z - A.dir.z * B.dir.x;
+		return Math.abs(sin) < CHAIN_JOINT_MIN_SIN;
+	}
+
+	// 是否同一条折线的相邻子段：除了 chainId 相同，还必须首尾相接（A 的终点 = B 的起点）。
+	// 只按 id 判断会把「复用同一个 id 的多条独立道路」误当成一条折线的两段而跳过路口，
+	// 于是这两条道路之间既没有裁剪也没有转角件，人行道直接铺到对方路面上（三等分 Y 型路口）。
+	isChainContinuation(A, B) {
+		if (A.chainId !== B.chainId) return false;
+		return A.end.distanceTo(B.start) < 1e-3 || B.end.distanceTo(A.start) < 1e-3;
+	}
+
+	// 在该点收尾 / 起始的所有「腿」：所在路段、由 P 指向道路内部的沿向、端点侧符号（-1 起点 / 1 终点）。
+	legsAt(P) {
+		const legs = [];
+		this.segments.forEach(seg => {
+			if (seg.start.distanceTo(P) < 1e-3) {
+				legs.push({ seg, dir: seg.dir.clone(), endSign: -1 });
+			} else if (seg.end.distanceTo(P) < 1e-3) {
+				legs.push({ seg, dir: seg.dir.clone().negate(), endSign: 1 });
+			}
+		});
+		return legs;
+	}
+
+	// 有多少条道路在该点收尾 / 起始。三条及以上（三等分 Y 型路口）时，
+	// 任意两条道路之间都没有「同一条车道」可对应，跨路口连接线会互相交叉，
+	// 转角边线也只是一条斜穿路面的短划，都属于多余涂料。
+	roadCountAtPoint(P) {
+		return this.legsAt(P).length;
+	}
+
+	// 三条及以上道路共端点的路口点（按坐标去重）。
+	// 这些点必须由「路口统一建模」处理，而不是继续用「任意两条道路配对」的老办法：
+	// 配对法会把同一个扇区交给不同的道路对各算一遍，同一块空地被铺上两三层，
+	// 同高度共面抢深度就是闪面，裁剪碎块就是尖刺。
+	collectJunctionPoints() {
+		const points = [];
+		this.segments.forEach(seg => {
+			[seg.start, seg.end].forEach(pt => {
+				if (this.roadCountAtPoint(pt) < 3) return;
+				if (points.some(q => q.distanceTo(pt) < 1e-3)) return;
+				points.push(pt.clone());
+			});
+		});
+		return points;
+	}
+
+	// 把路口拆成「扇区」：以 P 为顶点，按各条腿的朝向角排序，
+	// 相邻两条腿之间围出的那块空地就是一个扇区，由且仅由这对腿负责铺装。
+	// 这就是「三条道路共同计算最合适的共转角方式」：外转角只出现在空扇区上，
+	// 中间那条腿的两侧都是被它自己占住的窄楔（sweep 小、且另一侧腿就是它），
+	// 它只在左右两条道路的边线处被裁切，不参与任何外转角。
+	//
+	// 返回 null 表示该点不构成多路路口（腿数 < 3）。
+	// 每个扇区给出 sA / sB（转角落在 A、B 的哪一侧），与 applyXxxCorner 的约定一致。
+	junctionSectors(P) {
+		const legs = this.legsAt(P);
+		if (legs.length < 3) return null;
+		const ang = v => Math.atan2(v.z, v.x);
+		legs.sort((a, b) => ang(a.dir) - ang(b.dir));
+		const sectors = [];
+		for (let i = 0; i < legs.length; i++) {
+			const a = legs[i];
+			const b = legs[(i + 1) % legs.length];
+			let sweep = ang(b.dir) - ang(a.dir);
+			if (sweep <= 0) sweep += Math.PI * 2;
+			// 侧向符号必须由「扇区的角平分方向」判定，而不能直接拿另一条腿的方向判：
+			// 当扇区是优角（sweep > 180°，两条腿夹角很小）时，另一条腿落在本腿的负侧，
+			// 直接判符号会把转角件铺到扇区对面（压到别的道路车身里）。
+			const midAng = ang(a.dir) + sweep / 2;
+			const mid = new THREE.Vector3(Math.cos(midAng), 0, Math.sin(midAng));
+			const sA = mid.dot(a.seg.perp) >= 0 ? 1 : -1;
+			const sB = mid.dot(b.seg.perp) >= 0 ? 1 : -1;
+			sectors.push({
+				A: a.seg, B: b.seg, sA, sB, sweep,
+				aEndSign: a.endSign, bEndSign: b.endSign
+			});
+		}
+		return sectors;
+	}
+
+	// 折线拐点视作「两条道路端点相接」的伪交叉口：
+	// 写入 intersections 后，车道线与人行道在拐点处就会按与 L 型转角完全一致的规则裁剪
+	// （内侧退到交叉段的人行道外沿、外侧保留到端点），再由转角件闭合。
+	//
+	// 拐点必须按「全部子段两两首尾相接」扫描，而不能只在单个 points 数组内部相邻查找：
+	// 一条折线被拆成多条各自只含一段的记录时（points 里只有首尾两点），
+	// 相邻子段落在两条记录里，内部遍历看不到公共端点，拐点既不裁剪也不补件，
+	// 于是外侧留下楔形缺口（沥青与人行道同时缺角）、内侧两层网格重叠闪面。
+	computeChainJoints() {
+		this.chainJoints = [];
+		// 只按「无序子段对」扫描一次：同一条边若正反两种顺序各登记一次，
+		// 拐点会被重复写入 intersections，沥青补角、人行道转角件、车道线连接全部生成两遍，
+		// 两层共面网格互相重叠，表现为拐点处闪面。
+		for (let i = 0; i < this.segments.length; i++) {
+			const A0 = this.segments[i];
+			for (let j = i + 1; j < this.segments.length; j++) {
+				const B0 = this.segments[j];
+				if (A0.chainId !== B0.chainId) continue;
+				let joint = null;
+				if (A0.end.distanceTo(B0.start) < 1e-3) joint = { A: A0, B: B0, P: B0.start };
+				// 反向书写的折线（B 在前、A 在后）同样要识别，统一整理成 A 终点接 B 起点
+				else if (B0.end.distanceTo(A0.start) < 1e-3) joint = { A: B0, B: A0, P: A0.start };
+				if (!joint) continue;
+				// 夹角过小的拐点（近共线）按连续直线段处理，见 CHAIN_JOINT_MIN_SIN
+				if (this.isNearCollinear(joint.A, joint.B)) continue;
+				this.chainJoints.push({ A: joint.A, B: joint.B, P: joint.P.clone() });
+			}
+		}
+		this.chainJoints.forEach(({ A, B, P }) => {
+			A.intersections.push({ point: P.clone(), t: A.length, crossRoad: B, chainJoint: true });
+			B.intersections.push({ point: P.clone(), t: 0, crossRoad: A, chainJoint: true });
+		});
+		this.segments.forEach(seg => seg.intersections.sort((x, y) => x.t - y.t));
+	}
+
+	// 路口斑马线的沿路区间：路口两侧各一条，紧贴交叉道路人行道外沿并让出 CROSSWALK_GAP。
+	// 折线拐点只是同一条道路的转弯，不是路口，不画斑马线。
+	computeCrosswalkRanges() {
+		this.segments.forEach(seg => {
+			const ranges = [];
+			seg.intersections.forEach(int => {
+				if (int.chainJoint) return;
+				// 端头相接（T / L 型）不画斑马线：此时道路在路口内终止，
+				// 条带会落到交叉道路的沥青面上，方向和位置都不成立。
+				if (this.endSignAt(seg, int.t) !== 0) return;
+				const B = int.crossRoad;
+				if (this.endSignAt(B, this.paramOn(B, int.point)) !== 0) return;
+				const band = this.getCrossBandRange(seg, int, 0, B.totalWidth / 2);
+				if (!band) return;
+				const left = { t0: band[0] - CROSSWALK_GAP - CROSSWALK_LENGTH, t1: band[0] - CROSSWALK_GAP };
+				const right = { t0: band[1] + CROSSWALK_GAP, t1: band[1] + CROSSWALK_GAP + CROSSWALK_LENGTH };
+				[left, right].forEach(r => {
+					const t0 = Math.max(r.t0, 0);
+					const t1 = Math.min(r.t1, seg.length);
+					// 被路口或道路端点切得太短就不画，避免出现半条斑马线
+					if (t1 - t0 < Math.min(CROSSWALK_LENGTH * 0.5, 2)) return;
+					ranges.push({ t0, t1 });
+				});
+			});
+
+			ranges.sort((a, b) => a.t0 - b.t0);
+			const accepted = [];
+			ranges.forEach(r => {
+				// 相邻路口过近时斑马线会互相重叠，只保留先出现的一条
+				if (accepted.some(a => r.t0 < a.t1 - 1e-6 && r.t1 > a.t0 + 1e-6)) return;
+				accepted.push(r);
+			});
+			seg.crosswalkRanges = accepted;
+		});
+	}
+	// 将裁剪区间列表转为可绘制区间（求补集，与 fork.js 的 getSubRanges 思路一致）
+	rangesFromTrims(trims, totalLength) {
+		if (!trims.length) return [{ t0: 0, t1: totalLength }];
+		trims.sort((x, y) => x[0] - y[0]);
+		const merged = [];
+		trims.forEach(t => {
+			if (!merged.length || t[0] > merged[merged.length - 1][1] + 1e-6) merged.push([t[0], t[1]]);
+			else merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], t[1]);
+		});
+		const result = [];
+		let cursor = 0;
+		merged.forEach(([a, b]) => {
+			if (a > cursor + 1e-6) result.push({ t0: cursor, t1: a });
+			cursor = Math.max(cursor, b);
+		});
+		if (cursor < totalLength - 1e-6) result.push({ t0: cursor, t1: totalLength });
+		return result;
+	}
+
+	// 计算一条「沿本道路、相对中心线侧向偏移 offset」的线，进入/离开交叉道路车行道的沿路参数。
+	// 该线的侧向偏移会随 offset 平移，因此必须以交叉口参数 int.t 为基准、并带上 c*offset 修正：
+	//   s(t) = k*(t - int.t) + c*offset，其中 s 为该点到交叉道路中心线的有符号距离。
+	// 只按中心线求解（忽略 offset）在 90° 时恰好正确，斜交时会让线穿过交叉道路路面。
+	getCrossBandRange(segment, int, offset, half) {
+		const B = int.crossRoad;
+		const k = segment.dir.x * B.perp.x + segment.dir.z * B.perp.z;
+		const c = segment.perp.x * B.perp.x + segment.perp.z * B.perp.z;
+		if (Math.abs(k) < 1e-6) return null;
+		const tA = int.t + (-half - c * offset) / k;
+		const tB = int.t + (half - c * offset) / k;
+		return [Math.min(tA, tB), Math.max(tA, tB)];
+	}
+
+	// 把沿本道路的裁剪区间收窄到交叉道路车身真正存在的范围（0 ≤ s ≤ cross.length）。
+	// 端点相接时 half/sin(夹角) 在缓弯下会放大到几十米，把本道路的分隔线裁掉大半条，
+	// 再用交叉道路的端面把区间收回到拐点附近，只需在拐点处做一段小圆角接续。
+	// 区间与交叉道路车身完全不相交时返回 null，表示这里根本不需要裁剪。
+	clampBandToCrossBody(segment, int, offset, band) {
+		const B = int.crossRoad;
+		const k2 = segment.dir.x * B.dir.x + segment.dir.z * B.dir.z;
+		const c2 = segment.perp.x * B.dir.x + segment.perp.z * B.dir.z;
+		if (Math.abs(k2) < 1e-6) return band;
+		const sAt = this.paramOn(B, int.point) + offset * c2;
+		const t0 = int.t - sAt / k2;
+		const t1 = t0 + B.length / k2;
+		const lo = Math.max(band[0], Math.min(t0, t1));
+		const hi = Math.min(band[1], Math.max(t0, t1));
+		if (lo > hi) return null;
+		return [lo, hi];
+	}
+
+	// 交叉道路的车身是否压在本侧（lateral 的符号侧）：端点相接（L / T 型）时只压车身所在的内侧，
+	// 从中间穿过时两侧都压。
+	sideOverlapAt(segment, int, lateral) {
+		const B = int.crossRoad;
+		const bEndSign = this.endSignAt(B, this.paramOn(B, int.point));
+		if (bEndSign === 0) return true;
+		const bodyDir = bEndSign === 1 ? -1 : 1;
+		const bodyLateral = (B.dir.x * bodyDir) * segment.perp.x + (B.dir.z * bodyDir) * segment.perp.z;
+		return Math.sign(bodyLateral) === Math.sign(lateral);
+	}
+
+	// 本路段需要让开交叉道路的区间（返回补集，即实际可以绘制的部分）。
+	// offset：本线相对道路中心线的侧向偏移；margin：额外收缩量，车道线保留 0.5 避免与路面贴面，
+	// 人行道用 0 以便与转角件无缝衔接。
+	// sideOnly：只在交叉道路车身确实覆盖该侧时才裁剪（边线 / 条带用）——
+	// 交叉道路从中间穿过时两侧都裁剪，端点相接（L/T 型）时只裁剪车身所在的内侧，
+	// 外侧保留到端点由转角件衔接，避免被误切留下缝隙。
+	// onlyCarriageway：只让到交叉道路的路缘（半宽），而不是人行道外沿（总宽）。
+	getFreeRanges(segment, offset = 0, margin = 0.5, { sideOnly = false, onlyCarriageway = false } = {}) {
+		const trims = [];
+		segment.intersections.forEach(int => {
+			const B = int.crossRoad;
+			if (sideOnly && !this.sideOverlapAt(segment, int, offset)) return;
+			// 折线拐点是同一道路的延续，只退到交叉段的路缘（半宽），分隔线可以贴近拐点；
+			// 真实路口则退到交叉道路的人行道外沿，避免压到路口沥青面。
+			const half = (int.chainJoint && !sideOnly) || onlyCarriageway ? B.halfW : B.totalWidth / 2;
+			// 按本线的实际偏移裁剪：斜交时边线沿路方向多走/少走一段，
+			// 只用中心线求解会让边线越过交叉道路路缘，压在路口沥青面上（多余边线）。
+			let band = this.getCrossBandRange(segment, int, offset, half);
+			if (!band) return;
+			if (int.chainJoint && !sideOnly) {
+				// 拐点处只用交叉子段的端面裁剪，缓弯下才不会把整条分隔线裁掉
+				band = this.clampBandToCrossBody(segment, int, offset, band);
+				if (!band) return;
+			}
+			trims.push([
+				Math.max(0, band[0] - margin),
+				Math.min(segment.length, band[1] + margin)
+			]);
+		});
+		return this.rangesFromTrims(trims, segment.length);
+	}
+
+	// uvFrame：按道路局部坐标重写 UV（u 沿道路、v 沿路宽），
+	// 使铺装板缝随道路方向对齐，而不是始终对齐世界坐标轴。
+	createShapeGeometry(polygon, depth, uvFrame = null) {
+		const shape = new THREE.Shape();
+		shape.moveTo(polygon[0].x, polygon[0].z);
+		for (let i = 1; i < polygon.length; i++) shape.lineTo(polygon[i].x, polygon[i].z);
+		shape.closePath();
+		const geo = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false });
+		if (uvFrame) {
+			const pos = geo.attributes.position;
+			const uvAttr = geo.attributes.uv;
+			const { origin, dir, perp } = uvFrame;
+			for (let i = 0; i < pos.count; i++) {
+				// 挤出几何的局部 x/y 即世界 x/z
+				const dx = pos.getX(i) - origin.x;
+				const dz = pos.getY(i) - origin.z;
+				uvAttr.setXY(i, dx * dir.x + dz * dir.z, dx * perp.x + dz * perp.z);
+			}
+			uvAttr.needsUpdate = true;
+		}
+		return geo;
+	}
+
+	// 转角中心（两条侧向偏移线的合矢）在两条道路上的沿向投影符号。
+	// 用于区分「转角越过道路端点（外角）」还是「落在端点之内（内角）」。
+	cornerProjection(A, B, lateralA, lateralB) {
+		const dx = A.perp.x * lateralA + B.perp.x * lateralB;
+		const dz = A.perp.z * lateralA + B.perp.z * lateralB;
+		return {
+			sgnA: (dx * A.dir.x + dz * A.dir.z) > 0 ? 1 : -1,
+			sgnB: (dx * B.dir.x + dz * B.dir.z) > 0 ? 1 : -1
+		};
+	}
+
+	// 转角圆角曲线：以两条路缘延长线的交点为控制点的二次贝塞尔曲线。
+	// 两端点分别落在两条路缘上，且两端切线严格平行于各自路缘，
+	// 因此与直线段路缘平滑相接（不产生折角），直角与非直角转角均适用。
+	// insetA / insetB：沿路缘方向的内缩量（边线取半个线宽，路面取 0）。
+	//
+	// sharp 标记：两条路缘延长线交点紧贴 P 的一侧（路缘线夹角很小，典型出现在
+	// 两条道路夹角 120°~180° 的缓弯上）。此时交点距离只有约半个车行道宽，
+	// 贝塞尔曲线退化成一个尖角，沿法线外扩人行道宽度还会自交、画出三角形尖刺。
+	// 调用方据此改用直线收口：沥青补一个小三角、人行道补一个四边形，稳定且无缝。
+	getCornerCurve(A, B, P, sA, sB, insetA = 0, insetB = 0) {
+		const uA = A.perp.clone().multiplyScalar(sA);
+		const uB = B.perp.clone().multiplyScalar(sB);
+		const ta = P.clone().add(uA.clone().multiplyScalar(Math.max(A.halfW - insetA, 1e-3)));
+		const tb = P.clone().add(uB.clone().multiplyScalar(Math.max(B.halfW - insetB, 1e-3)));
+		const va = P.clone().add(uA.clone().multiplyScalar(A.halfW));
+		const vb = P.clone().add(uB.clone().multiplyScalar(B.halfW));
+		const cross = this.lineIntersect(va, A.dir, vb, B.dir);
+		const ctrl = cross ? new THREE.Vector3(cross.x, 0, cross.z) : va.clone().add(vb).sub(P);
+		// 同宽道路下交点距离为 halfW / cos(θ/2)，θ 为该侧路缘线夹角：
+		// θ = 90° → 1.41 halfW（正常圆角），θ = 30° → 1.03 halfW（退化为尖角），
+		// θ = 150° → 3.86 halfW（贝塞尔弧顶被甩到 2.4 halfW 外，远超路缘）。
+		// 因此两端都要判：交点过近（θ 小，尖角）与交点过远（θ 大，近乎直通的缓弯）
+		// 都不能用贝塞尔圆弧 —— 缓弯的弧顶会鼓出十几米压进人行道，
+		// 外扩时还会自交画出半圆鼓包和尖刺。这两种情况统一改用直线收口：
+		// 沥青补一个小三角、人行道补一个斜接四边形 / 五边形，尺度永远不超过路宽。
+		// 以两条道路半宽之和为基准：0.6 对应 θ ≈ 56°，1.3 对应 θ ≈ 135°，
+		// 直角（0.71）与 120° 的 Y 型路口（1.0）都落在圆弧区间内。
+		const size = A.halfW + B.halfW;
+		const ctrlDist = ctrl.distanceTo(P);
+		const sharp = ctrlDist < size * 0.6 || ctrlDist > size * 1.3;
+		return { ta, tb, ctrl, sharp };
+	}
+
+	// 采样二次贝塞尔曲线
+	sampleCornerCurve({ ta, tb, ctrl }, steps) {
+		const pts = [];
+		for (let i = 0; i <= steps; i++) {
+			const t = i / steps;
+			const k0 = (1 - t) * (1 - t);
+			const k1 = 2 * t * (1 - t);
+			const k2 = t * t;
+			pts.push(ta.clone().multiplyScalar(k0)
+				.add(ctrl.clone().multiplyScalar(k1))
+				.add(tb.clone().multiplyScalar(k2)));
+		}
+		return pts;
+	}
+
+	// 沿曲线法线外扩 width（取远离转角交点的一侧），得到等宽的外边界
+	offsetCurve(points, width, from) {
+		const out = [];
+		for (let i = 0; i < points.length; i++) {
+			const prev = points[Math.max(0, i - 1)];
+			const next = points[Math.min(points.length - 1, i + 1)];
+			const d = next.clone().sub(prev);
+			if (d.lengthSq() < 1e-12) {
+				out.push(points[i].clone());
+				continue;
+			}
+			const n = this.rotate90(d).normalize();
+			if (n.dot(points[i].clone().sub(from)) < 0) n.negate();
+			out.push(points[i].clone().add(n.multiplyScalar(width)));
+		}
+		return out;
+	}
+
+	// 主路面（对应传送线平面）。路口处多条道路的矩形会在同一高度直接叠加：两层共面沥青互相抢深度，
+	// 就是路口整片闪面。这里按段序依次减去前面各段的矩形：路口那块归先铺的道路，
+	// 后面的道路只铺自己独有的部分。各块互不重叠，并集仍等于所有矩形的并集，因此不会在路口挖出空洞。
+	createCarriageways() {
+		const mat = this.createAsphaltMaterial();
+		this._asphaltPieces = [];
+		this.segments.forEach((seg, i) => {
+			let pieces = [this.ensureCCW(seg.polygon)];
+			for (let j = 0; j < i; j++) pieces = this.subtractFromPieces(pieces, this.segments[j].polygon);
+			pieces = pieces.map(p => this.cleanPoly(p)).filter(p => p.length >= 3 && this.polygonArea(p) > 1e-3);
+			pieces.forEach(p => {
+				this._asphaltPieces.push(p.map(v => v.clone()));
+				this.addFlatMesh(this.createShapeGeometry(p, this.carriagewayThickness), mat, `carriageway_${seg.id}`, 0);
+			});
+		});
+	}
+
+	// 两条道路端点相接构成 L 型转角时，外侧角的主路面会留下缺口，此处补齐
+	createCarriagewayCorners() {
+		const mat = this.createAsphaltMaterial();
+		this._cwPieces = [];
+
+		// 三条及以上道路共端点：按扇区统一建模，每个扇区只由围出它的那对相邻腿补一次。
+		// 先做这一步，后面的「两条道路配对」只负责真正的两路转角，不再碰这些点。
+		this.collectJunctionPoints().forEach(P => {
+			const sectors = this.junctionSectors(P);
+			if (!sectors) return;
+			sectors.forEach(sec => {
+				// 扇区里若还有别的道路车身穿过（例如第四条道路横穿路口），这一块由它自己铺
+				if (this.quadrantBlockedByOtherRoad(sec.A, sec.B, P, sec.sA, sec.sB)) return;
+				this.applyCarriagewayCorner(
+					sec.A, sec.B, P, sec.sA, sec.sB,
+					sec.aEndSign, sec.bEndSign, mat, false, true
+				);
+			});
+		});
+
+		this.forEachRoadPair((A, B, P, ta, tb) => {
+			const aEndSign = this.endSignAt(A, ta);
+			const bEndSign = this.endSignAt(B, tb);
+			// 仅当两条道路端点相接（收尾/起始）时才构成转角，需要补齐外侧缺口
+			if (aEndSign === 0 || bEndSign === 0) return;
+			// 多路路口已在上面按扇区统一处理，这里不再按「两条道路配对」重复补一遍
+			if (this.roadCountAtPoint(P) >= 3) return;
+			this.addCarriagewayCorner(A, B, P, aEndSign, bEndSign, mat);
+		});
+
+		// 折线拐点：A 的终点与 B 的起点重合，等价于两条道路端点相接的 L 型转角，
+		// 同样补外侧沥青圆角（含沿圆弧连续走线的边线）。
+		// 内角不补：两条子段的路面矩形都延伸到穿过拐点的端面，内角楔形早已被铺满，
+		// 再补一块同高的三角形就变成两层共面沥青互相抢深度（缓弯处闪面）。
+		this.chainJoints.forEach(({ A, B, P }) => {
+			// 该点还有第三条道路时按路口处理（见上），不再重复补拐点沥青，
+			// 否则同一楔形会被铺两层、共面闪面。
+			if (this.roadCountAtPoint(P) >= 3) return;
+			this.addCarriagewayCorner(A, B, P, 1, -1, mat, true);
+		});
+	}
+
+	addCarriagewayCorner(A, B, P, aEndSign, bEndSign, mat, outerOnly = false) {
+		this.forEachQuadrant(A, B, P, (sA, sB) =>
+			this.applyCarriagewayCorner(A, B, P, sA, sB, aEndSign, bEndSign, mat, outerOnly));
+	}
+
+	// 单个扇区的沥青补角。sA / sB 是「转角落在两条道路的哪一侧」的符号：
+	// 两条道路共点时由 addCarriagewayCorner 遍历四种组合再按象限阻塞过滤；
+	// 三条及以上道路共点时由 junctionSectors 显式给出，每个扇区只调用一次。
+	// sectorMode 为真时（扇区显式给出），这块区域一定落在两条腿之间、两条路缘都朝向它，
+	// 必然是外角圆角，不再用 endSign 的沿向投影去区分内外角。
+	applyCarriagewayCorner(A, B, P, sA, sB, aEndSign, bEndSign, mat, outerOnly = false, sectorMode = false) {
+		const steps = 16;
+		// 两条道路在拐点处各有一个转角侧：
+		//   外角（凸侧）：落在两条道路端点"越过"的一侧，符号与 aEndSign / bEndSign 同向；
+		//   内角（凹侧）：落在两条道路"背对背"的一侧，符号与 aEndSign / bEndSign 反向。
+		// 内角是两条路面各自到端点就终止、中间留下的楔形空洞，同样必须补沥青，
+		// 否则会露出背景（缓弯内角表现为一个黑色三角形）。
+		const { sgnA, sgnB } = this.cornerProjection(A, B, sA * A.halfW, sB * B.halfW);
+		const outer = sectorMode || (sgnA === aEndSign && sgnB === bEndSign);
+		const inner = !sectorMode && sgnA === -aEndSign && sgnB === -bEndSign;
+		if (!outer && !inner) return;
+		if (outerOnly && !outer) return;
+
+		// 外侧路缘不再相交形成尖角，改为圆角曲线：
+		// 两端落在两条道路的路缘端头、切线平行于路缘，与直线段路面平滑相接。
+		// 路缘线夹角过小（尖角）或过大（近乎直通的缓弯）时曲线会失控（尖刺 / 十几米大鼓包），
+		// 直接用两条路缘端点构成的小三角收口，尺度永远不超过路宽。
+		const curve = this.getCornerCurve(A, B, P, sA, sB, 0, 0);
+		// 确保与主路面一致的逆时针绕序，避免背面朝上被裁剪
+		const poly = this.ensureCCW((outer && !curve.sharp)
+			? [P.clone(), ...this.sampleCornerCurve(curve, steps)]
+			: [P.clone(), curve.ta.clone(), curve.tb.clone()]);
+
+		// 沥青补角件不能与任何车行道矩形共面重叠：路口沥青已由各道路矩形铺满，
+		// 补角只要压在其中任何一块上就是两层同高沥青互相抢深度闪面。
+		// 车行道各块已按段序互减过，这里逐块减掉，只保留真正落在路缘之外的部分。
+		let pieces = this.dedupePieces([poly], this._asphaltPieces || []);
+		// 补角件之间同样不允许共面重叠，否则两层沥青互相抢深度闪面
+		pieces = this.dedupePieces(pieces, this._cwPieces || []);
+		pieces.forEach(q => {
+			this._cwPieces.push(q.map(v => v.clone()));
+			this.addFlatMesh(this.createShapeGeometry(q, this.carriagewayThickness), mat, 'carriageway_corner', 0);
+		});
+
+		// 边线沿转角圆弧连续走线（与两条道路的直线段边线首尾相接）。
+		// 内角是凹角，两条边线各自到端点即可，不需要沿内角连线再接一段（会压在路面上）。
+		// 三条及以上道路共端点的路口（三等分 Y 型）没有可包裹的转角，
+		// 这条边线只会变成一条斜穿路口的短划，属于多余涂料，直接不画。
+		if (outer && A.laneLine.edge && this.roadCountAtPoint(P) < 3) {
+			// 与直线段边线一一对应：外线内缩半个线宽，双线时再沿圆弧画一条内线
+			const insetsA = this.edgeInsets(A.laneLine);
+			const insetsB = this.edgeInsets(B.laneLine);
+			insetsA.forEach((ia, i) => this.drawCornerEdgeLine(A, B, P, sA, sB, ia, insetsB[Math.min(i, insetsB.length - 1)]));
+		}
+	}
+
+	// 沿转角圆弧绘制边线：曲线内缩半个线宽，与两侧直线段边线接续
+	drawCornerEdgeLine(A, B, P, sA, sB, insetA, insetB) {
+		const cfg = A.laneLine;
+		const color = cfg.edgeColor || cfg.color;
+		const width = cfg.edgeWidth != null ? cfg.edgeWidth : cfg.width;
+		const style = cfg.edgeStyle || 'solid';
+		// 边线中心线必须取「路缘圆弧的等距内缩」，而不是把贝塞尔的两个端点内缩：
+		// 二次贝塞尔共享控制点，只内缩端点时弧中部几乎不动（实测只内缩 0.07 m），
+		// 条带的抗锯齿外沿会在弧中部越过路缘、压到人行道上（每个转角约 0.65 m²）。
+		// 这里按 0 内缩采样路缘圆弧，再逐点沿法线向路口内推半个带宽：
+		// 条带外沿正好压在路缘圆弧上，与两侧直线段边线（同样按带宽内缩）首尾接平。
+		const curb = this.getCornerCurve(A, B, P, sA, sB, 0, 0);
+		const half = this.paintBandHalf(width, style);
+		const offA = Math.max(insetA, half);
+		const offB = Math.max(insetB, half);
+		let pts;
+		if (curb.sharp) {
+			// 尖锐侧圆弧退化，边线直接两点直线连接两个路缘端点，避免曲线自交
+			pts = [
+				this.sidePoint(P, A, sA * Math.max(A.halfW - offA, 1e-3)),
+				this.sidePoint(P, B, sB * Math.max(B.halfW - offB, 1e-3))
+			];
+		} else {
+			// 采样步数与路面补角、人行道转角件保持一致（都是 16）：
+			// 三条折线若用不同步数逼近同一条曲线，中间会错开一个弦高，
+			// 边线条带外沿就会越过路缘，压到人行道上。
+			const raw = this.sampleCornerCurve(curb, 16);
+			pts = raw.map((p, i) => {
+				const t = i / (raw.length - 1);
+				const d = offA + (offB - offA) * t;
+				const prev = raw[Math.max(0, i - 1)];
+				const next = raw[Math.min(raw.length - 1, i + 1)];
+				const tangent = next.clone().sub(prev);
+				if (tangent.lengthSq() < 1e-12) return p;
+				const normal = this.rotate90(tangent).normalize();
+				// 法线取指向路口（P）的一侧，即路缘内侧
+				if (normal.dot(P.clone().sub(p)) < 0) normal.negate();
+				return p.clone().add(normal.multiplyScalar(d));
+			});
+		}
+		this.drawPaintRibbon(pts, width, color, style, cfg, 'laneLine_corner');
+	}
+
+	// 沿折线铺一条涂料条带（曲线车道线 / 转角边线共用）：
+	// 逐点取法线向两侧外扩半个带宽，u 记录弧长、v 为带宽方向的有符号偏移，
+	// 与 createPaintMaterial 的 UV 约定一致，虚线 / 双线 / 抗锯齿全部交给材质。
+	drawPaintRibbon(points, width, color, style, cfg, name) {
+		if (!points || points.length < 2) return;
+		const half = this.paintBandHalf(width, style);
+		const mat = this.createPaintMaterial(color, style, width, cfg.dashLength, cfg.gapLength);
+
+		const positions = [];
+		const uvs = [];
+		const indices = [];
+		let acc = 0;
+		for (let i = 0; i < points.length; i++) {
+			const p = points[i];
+			const prev = points[Math.max(0, i - 1)];
+			const next = points[Math.min(points.length - 1, i + 1)];
+			const tangent = next.clone().sub(prev);
+			const normal = tangent.lengthSq() < 1e-12
+				? new THREE.Vector3(0, 0, 1)
+				: new THREE.Vector3(-tangent.z, 0, tangent.x).normalize();
+			if (i > 0) acc += p.distanceTo(points[i - 1]);
+			const left = p.clone().add(normal.clone().multiplyScalar(-half));
+			const right = p.clone().add(normal.clone().multiplyScalar(half));
+			positions.push(left.x, 0, left.z, right.x, 0, right.z);
+			uvs.push(acc, -half, acc, half);
+			if (i > 0) {
+				const a = (i - 1) * 2;
+				indices.push(a, a + 1, a + 3, a, a + 3, a + 2);
+			}
+		}
+
+		const geo = new THREE.BufferGeometry();
+		geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+		geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+		geo.setIndex(indices);
+		geo.computeVertexNormals();
+
+		this.addPaintMesh(geo, mat, name || 'laneLine_paint', 2);
+	}
+
+	// 半平面裁剪（Sutherland-Hodgman）：保留多边形中满足 dot(p - origin, dir) >= 0 的部分。
+	// 用于斜交转角件收口，把越过道路端头的楔形裁掉。
+	clipHalfPlane(poly, origin, dir) {
+		if (!poly || poly.length < 3) return poly || [];
+		const out = [];
+		for (let i = 0; i < poly.length; i++) {
+			const cur = poly[i];
+			const nxt = poly[(i + 1) % poly.length];
+			const sc = this.alongFrom(origin, dir, cur);
+			const sn = this.alongFrom(origin, dir, nxt);
+			const inCur = sc >= -1e-6;
+			const inNxt = sn >= -1e-6;
+			if (inCur) out.push(cur.clone());
+			if (inCur !== inNxt) {
+				const denom = sc - sn;
+				if (Math.abs(denom) > 1e-9) {
+					const t = sc / denom;
+					out.push(cur.clone().lerp(nxt, t));
+				}
+			}
+		}
+		return out;
+	}
+
+	// 有符号面积（鞋带公式，逆时针为正）
+	signedArea(poly) {
+		let area = 0;
+		for (let k = 0; k < poly.length; k++) {
+			const q1 = poly[k];
+			const q2 = poly[(k + 1) % poly.length];
+			area += q1.x * q2.z - q2.x * q1.z;
+		}
+		return area / 2;
+	}
+
+	// 面积加权的多边形重心。凸块的重心必然落在自身内部，用于兜底判定「整块落在
+	// 对方内部」的重叠：这种细长碎块（被切出来的十几厘米宽的斜条）顶点全压在对方
+	// 边界附近，格点采样会整格跳过，只能靠重心识别。
+	polyCentroid(poly) {
+		let a = 0;
+		let cx = 0;
+		let cz = 0;
+		for (let k = 0; k < poly.length; k++) {
+			const q1 = poly[k];
+			const q2 = poly[(k + 1) % poly.length];
+			const cross = q1.x * q2.z - q2.x * q1.z;
+			a += cross;
+			cx += (q1.x + q2.x) * cross;
+			cz += (q1.z + q2.z) * cross;
+		}
+		if (Math.abs(a) < 1e-12) return null;
+		return { x: cx / (3 * a), z: cz / (3 * a) };
+	}
+
+	// 统一多边形绕序，保证挤出后正面朝上
+	ensureCCW(poly) {
+		if (this.signedArea(poly) < 0) poly.reverse();
+		return poly;
+	}
+
+	polygonArea(poly) {
+		return Math.abs(this.signedArea(poly));
+	}
+
+	// 道路某侧人行道的可用区段，并附带两端的裁剪线。
+	// 斜交时裁剪线取「与交叉道路平行、位于其人行道外沿」的直线，
+	// 而不是垂直于本道路的切口：这样人行道条带与转角件沿同一条边界闭合，
+	// 任何夹角下都不会出现楔形缺口或相互重叠。
+	getSidewalkRanges(segment, sSide) {
+		const sw = this.sidewalkWidth;
+		const aIn = sSide * segment.halfW;
+		const aOut = sSide * (segment.halfW + sw);
+		const aMid = sSide * (segment.halfW + sw / 2);
+		const trims = [];
+		const cuts = [];
+
+		segment.intersections.forEach(int => {
+			const B = int.crossRoad;
+
+			// 端点相接（L 型转角 / 折线拐点）时按侧区分处理，不能一律放行：
+			//   凸侧（外角）：交叉道路不在这侧，条带无需让位，直接走到端点、按垂直于本段的端面收口，
+			//     与转角件（缓弯四边形件 / 圆弧件）的端面共享同一条边，不会留下楔形缺口；
+			//   凹侧（内角）：交叉道路车身就在这侧，两条道路的条带在拐点附近互相压住，
+			//     必须继续按交叉道路人行道外沿裁剪，否则两层共面网格重叠会闪烁、并甩出多余薄片；
+			//     被裁掉的空缺由平行四边形转角件填满（其两条边正是这里的裁剪线）。
+			if (!this.sideOverlapAt(segment, int, aMid)) return;
+
+			// 人行道内侧边缘进入 / 离开交叉道路人行道外沿的沿路位置。
+			// 必须按本侧的实际偏移 aIn 求解：漏掉偏移会让切割线整体平移，斜交时出现缺口或重叠。
+			const band = this.getCrossBandRange(segment, int, aIn, B.halfW + sw);
+			if (!band) return;
+			const [lo, hi] = band;
+
+			// 该边界处的裁剪线：过内侧边缘交点、方向平行于交叉道路
+			const cutAt = t => ({ point: this.atPoint(segment, t, aIn), dir: B.dir.clone() });
+			trims.push([Math.max(0, lo), Math.min(segment.length, hi)]);
+			cuts.push({ lo, hi, cutAt });
+		});
+
+		return this.rangesFromTrims(trims, segment.length).map(r => {
+			let startLine = null;
+			let endLine = null;
+			cuts.forEach(cut => {
+				if (Math.abs(cut.hi - r.t0) < 1e-3) startLine = cut.cutAt(cut.hi);
+				if (Math.abs(cut.lo - r.t1) < 1e-3) endLine = cut.cutAt(cut.lo);
+			});
+			return { t0: r.t0, t1: r.t1, aIn, aOut, startLine, endLine };
+		});
+	}
+
+	// 由区段信息构造人行道条带多边形：两端按裁剪线斜切，缺省为垂直于道路的切口
+	buildStripPolygon(seg, { t0, t1, aIn, aOut, startLine, endLine }) {
+		// 求某条偏移线（方向 = 本道路）与裁剪线的交点，失败则退回垂直切口
+		const meet = (t, lateral, line) => {
+			const p = this.atPoint(seg, t, lateral);
+			if (!line) return p;
+			return this.linePoint(p, seg.dir, line.point, line.dir) || p;
+		};
+
+		const i0 = meet(t0, aIn, startLine);
+		const i1 = meet(t1, aIn, endLine);
+		const o1 = meet(t1, aOut, endLine);
+		const o0 = meet(t0, aOut, startLine);
+		return this.ensureCCW([i0, i1, o1, o0]);
+	}
+
+	// 左右人行道（对应传送线挡板），交叉口处按侧向感知裁剪，斜交时按交叉道路外沿斜切
+	createSidewalks() {
+		const mat = this.createSidewalkMaterial();
+		const height = this.sidewalkHeight;
+		// 记录已经铺下的条带，供转角件避让：转角件只要压在条带上就是两层共面网格，
+		// 会互相抢深度闪面，因此转角件一律先减掉条带占地，只保留真正空缺的部分。
+		this._swStrips = [];
+		this._swPieces = [];
+		this.segments.forEach(seg => {
+			// 三条及以上道路共端点（三等分 Y 型路口）时，条带不再按「交叉道路人行道外沿」斜切：
+			// 那种斜切会把转角处的楔形区域整块切掉，而转角件（带圆弧、非凸）在多次裁剪去重后
+			// 经常整块被丢弃，最终在路口外圈留下缺口或细缝。
+			// 这里改为整条道路的完整人行道带，先减掉所有交叉道路的车行道占地与沥青补角，
+			// 再与已铺条带互相去重：两条带在路口处正好以交叉道路的路缘 / 端面为共同边界，
+			// 既不会留缝，也不会出现两层同高度网格互相抢深度。
+			const multi = this.segmentAtMultiJunction(seg);
+			[1, -1].forEach(sSide => {
+				if (multi) {
+					this.buildFullBandPieces(seg, sSide).forEach(poly => this.addSidewalkStrip(seg, poly, mat, height));
+					return;
+				}
+				this.getSidewalkRanges(seg, sSide).forEach(range => {
+					if (range.t1 - range.t0 <= 1e-6) return;
+					this.addSidewalkStrip(seg, this.buildStripPolygon(seg, range), mat, height);
+				});
+			});
+		});
+	}
+
+	// 该道路是否参与「三条及以上道路共端点」的路口
+	segmentAtMultiJunction(seg) {
+		return seg.intersections.some(int => this.roadCountAtPoint(int.point) >= 3);
+	}
+
+	// 整条道路某一侧的完整人行道带：直接取 lateral ∈ [halfW, halfW+sw] 的矩形，
+	// 再逐块减掉其它道路的车行道占地（路缘之内都是沥青，人行道不能压上去）、
+	// 沥青补角（转角圆角属于路面，人行道必须让开）与已铺条带。
+	buildFullBandPieces(seg, sSide) {
+		const aIn = sSide * seg.halfW;
+		const aOut = sSide * (seg.halfW + this.sidewalkWidth);
+		const band = this.ensureCCW([
+			this.atPoint(seg, 0, aIn),
+			this.atPoint(seg, 0, aOut),
+			this.atPoint(seg, seg.length, aOut),
+			this.atPoint(seg, seg.length, aIn)
+		]);
+		let pieces = this.carveOutsideCarriageways(band);
+		// 沥青补角件同样是真实铺装（转角圆角属于路面），条带不能压上去：
+		// 人行道抬高了 0.15 m，压上去就等于把人行道的方块盖在路口圆角上，
+		// 圆角被整块吃掉、路口处人行道穿入路面。补角件是凸的圆弧楔形，
+		// 用凸减法切条带不会切出自相重叠的碎块。
+		pieces = this.dedupePieces(pieces, this._cwPieces || []);
+		pieces = this.dedupePieces(pieces, this._swStrips);
+		return pieces;
+	}
+
+	addSidewalkStrip(seg, poly, mat, height) {
+		if (!poly || poly.length < 3 || this.polygonArea(poly) < 1e-3) return;
+		this._swStrips.push(poly.map(v => v.clone()));
+		this.addFlatMesh(this.createShapeGeometry(poly, height, {
+			origin: seg.start,
+			dir: seg.dir,
+			perp: seg.perp
+		}), mat, `sidewalk_${seg.id}`, height);
+	}
+
+	// 在交叉口转角处生成平行四边形人行道转角件，使两条道路的人行道连通
+	createSidewalkCorners() {
+		const mat = this.createSidewalkMaterial();
+		const sw = this.sidewalkWidth;
+		const h = this.sidewalkHeight;
+
+		// 三条及以上道路共端点：按扇区统一建模。每个扇区只由围出它的那对相邻腿生成一次，
+		// 中间那条腿只在左右两条道路的边线处被裁切，不参与任何外转角计算。
+		this.collectJunctionPoints().forEach(P => {
+			const sectors = this.junctionSectors(P);
+			if (!sectors) return;
+			sectors.forEach(sec => {
+				if (this.quadrantBlockedByOtherRoad(sec.A, sec.B, P, sec.sA, sec.sB)) return;
+				this.applySidewalkCorner(
+					sec.A, sec.B, P, sec.sA, sec.sB,
+					sec.aEndSign, sec.bEndSign, mat, sw, h, true
+				);
+			});
+		});
+
+		this.forEachRoadPair((A, B, P, ta, tb) => {
+			// 多路路口已按扇区统一处理，这里不再按「两条道路配对」重复铺一遍
+			if (this.roadCountAtPoint(P) >= 3) return;
+			this.addSidewalkCorner(A, B, P, ta, tb, mat, sw, h);
+		});
+
+		// 折线拐点：ta = A.length、tb = 0，等价于 L 型端点相接，
+		// 外侧生成包裹人行道的 L 型转角件，内侧由平行四边形转角件把两条条带接合，
+		// 与两侧条带的裁剪线（平行于相邻子段）沿同一条边界闭合。
+		this.chainJoints.forEach(({ A, B, P }) => {
+			// 该点还有第三条道路时按路口处理（见上），不再单独补拐点转角件，
+			// 否则同一扇区会被铺两层、共面闪面。
+			if (this.roadCountAtPoint(P) >= 3) return;
+			this.addSidewalkCorner(A, B, P, A.length, 0, mat, sw, h);
+		});
+	}
+
+	addSidewalkCorner(A, B, P, ta, tb, mat, sw, h) {
+		const aEndSign = this.endSignAt(A, ta);
+		const bEndSign = this.endSignAt(B, tb);
+		this.forEachQuadrant(A, B, P, (sA, sB) =>
+			this.applySidewalkCorner(A, B, P, sA, sB, aEndSign, bEndSign, mat, sw, h));
+	}
+
+	// 单个扇区的人行道转角件。sA / sB 的含义与 applyCarriagewayCorner 一致：
+	// 两条道路共点时由 addSidewalkCorner 遍历四种组合并按象限阻塞过滤；
+	// 三条及以上道路共点时由 junctionSectors 显式给出，每个扇区只调用一次。
+	// sectorMode 为真时（扇区显式给出），这块区域一定落在两条腿之间的空扇区上，
+	// 必然需要沿路缘圆弧外扩的 L 型包裹件，不再用沿向投影去判断是否越过端点。
+	applySidewalkCorner(A, B, P, sA, sB, aEndSign, bEndSign, mat, sw, h, sectorMode = false) {
+		const aIn = sA * A.halfW;
+		const aOut = sA * (A.halfW + sw);
+		const bIn = sB * B.halfW;
+		const bOut = sB * (B.halfW + sw);
+
+		// 转角中心：判断该转角是否落在两条道路实际延伸的象限内（避免在端点处生成悬空转角）
+		const { sgnA, sgnB } = this.cornerProjection(A, B, sA * (A.halfW + sw / 2), sB * (B.halfW + sw / 2));
+		const aPast = sgnA === aEndSign;
+		const bPast = sgnB === bEndSign;
+
+		// 两条道路端点相接构成 L 型转角时，外侧角需要一整块 L 形包裹件
+		// （平行四边形只覆盖重叠角，会留缝）。共端点道路 ≥3 时同样需要它来补外圈，
+		// 与条带 / 其它补件的重叠统一由 addSidewalkPolygon 里的去重逻辑切掉。
+		if (sectorMode || (aEndSign !== 0 && bEndSign !== 0 && aPast && bPast)) {
+			this.addSidewalkLCorner(A, B, P, sA, sB, aIn, aOut, bIn, bOut, mat, sw, h);
+			return;
+		}
+
+		// 其余情况是「两条条带各自被对方裁掉一块」留下的空缺。
+		// 判定「某条道路的条带在本侧被对方车身裁掉」：对方车身方向指向本侧即为裁掉；
+		// 对方从中间穿过（endSign === 0）时车身向两侧延伸，两侧都算被裁。
+		// 门控只要求「至少一侧被裁」：只要有一侧的条带在此终止，这块平行四边形
+		// 就不会被另一侧连续的条带覆盖，必须补上，否则路口外侧会露出背景
+		//（T 型 / 十字路口远端外侧的 4×4 m 缺口，就是漏判这一侧造成的）。
+		// 补件与条带 / 沥青 / 其它补件的重叠，统一由 addSidewalkPolygon 的去重逻辑切掉。
+		const aBodyDir = aEndSign === 1 ? A.dir.clone().negate() : A.dir.clone();
+		const bBodyDir = bEndSign === 1 ? B.dir.clone().negate() : B.dir.clone();
+		const aTrimmed = bEndSign === 0 || bBodyDir.dot(A.perp) * sA > 0;
+		const bTrimmed = aEndSign === 0 || aBodyDir.dot(B.perp) * sB > 0;
+		if (!aTrimmed && !bTrimmed) return;
+
+		// 四条边界线两两相交围出平行四边形：内沿贴着两条路缘、外沿贴着人行道外沿
+		const v1 = this.linePoint(this.sidePoint(P, A, aIn), A.dir, this.sidePoint(P, B, bIn), B.dir);
+		const v2 = this.linePoint(this.sidePoint(P, A, aIn), A.dir, this.sidePoint(P, B, bOut), B.dir);
+		const v3 = this.linePoint(this.sidePoint(P, A, aOut), A.dir, this.sidePoint(P, B, bOut), B.dir);
+		const v4 = this.linePoint(this.sidePoint(P, A, aOut), A.dir, this.sidePoint(P, B, bIn), B.dir);
+		if (!v1 || !v2 || !v3 || !v4) return;
+
+		let poly = [v1, v2, v3, v4];
+		// 这块四边形的两条边就是两条条带的裁剪线（平行于交叉道路人行道外沿），
+		// 端点相接时它合法地跨过 A 的终点 / B 的起点，因此只裁剪「非路口端」，
+		// 否则会被单条道路的范围切成碎片、留下缺口。
+		if (aEndSign !== -1) poly = this.clipHalfPlane(poly, A.start, A.dir);
+		if (aEndSign !== 1) poly = this.clipHalfPlane(poly, A.end, A.dir.clone().negate());
+		if (bEndSign !== -1) poly = this.clipHalfPlane(poly, B.start, B.dir);
+		if (bEndSign !== 1) poly = this.clipHalfPlane(poly, B.end, B.dir.clone().negate());
+		this.addSidewalkPolygon(poly, A, B, mat, h, P);
+	}
+
+	// 一条道路的完整占地（车行道 + 两侧人行道）矩形。
+	// 用于让转角件避让「第三条道路」：三等分 Y 型路口的每个转角件都会有一部分
+	// 落在对面那条道路的占地上，不裁掉就会变成穿进路面的人行道。
+	roadFootprint(seg, extra = this.sidewalkWidth) {
+		const w = seg.halfW + extra;
+		return this.ensureCCW([
+			this.atPoint(seg, 0, w),
+			this.atPoint(seg, 0, -w),
+			this.atPoint(seg, seg.length, -w),
+			this.atPoint(seg, seg.length, w)
+		]);
+	}
+
+	// 减掉所有道路的车行道占地，只保留路缘之外的部分。
+	// 共端点道路 ≥3 时路口沥青由各道路矩形叠出来，转角件落在其中任何一块上
+	// 都会变成两层共面沥青互相抢深度，必须整体挖掉。
+	carveOutsideCarriageways(poly) {
+		let pieces = [this.ensureCCW(poly)];
+		this.segments.forEach(seg => {
+			pieces = this.subtractFromPieces(pieces, this.roadFootprint(seg, 0));
+		});
+		return pieces.filter(p => p.length >= 3);
+	}
+
+	// 去掉重复顶点（含首尾重复）。零长度边会让半平面裁剪的方向向量退化成零向量，
+	// 此时「内侧」和「外侧」都会被判成全在界内，同一块多边形会被输出两遍。
+	cleanPoly(poly, eps = 1e-4) {
+		if (!poly || poly.length < 3) return [];
+		const out = [];
+		for (const p of poly) {
+			const last = out[out.length - 1];
+			if (last && Math.hypot(p.x - last.x, p.z - last.z) < eps) continue;
+			out.push(p);
+		}
+		while (out.length >= 3) {
+			const a = out[0];
+			const b = out[out.length - 1];
+			if (Math.hypot(a.x - b.x, a.z - b.z) < eps) out.pop();
+			else break;
+		}
+		return out;
+	}
+
+	// 半平面裁剪（可分裂版）：返回若干个互不重叠的环。
+	// 单环版对非凸多边形不成立：一刀把多边形切成两块时，它会把两块沿裁剪线串成一个环，
+	// 该环自相重叠（面积算出来偏大），铺到地上就是共面闪面。这里按「入界链」分别闭合，
+	// 每条链的两个端点都落在裁剪线上，闭合边贴着裁剪线，块与块天然不重叠。
+	clipHalfPlaneSplit(poly, origin, dir) {
+		const src = this.cleanPoly(poly);
+		if (src.length < 3) return [];
+		if (dir.lengthSq() < 1e-18) return [];
+		const n = src.length;
+		const s = src.map(p => this.alongFrom(origin, dir, p));
+		// 全部在界内：整块保留
+		if (s.every(v => v >= -1e-6)) return [src.map(p => p.clone())];
+		// 从第一个界外顶点起遍历，保证链不会跨越数组首尾
+		const start = s.findIndex(v => v < -1e-6);
+		const rings = [];
+		let chain = null;
+		for (let k = 0; k <= n; k++) {
+			const i = (start + k) % n;
+			const j = (i + 1) % n;
+			const cur = src[i];
+			const nxt = src[j];
+			const inCur = s[i] >= -1e-6;
+			const inNxt = s[j] >= -1e-6;
+			if (inCur) {
+				if (!chain) chain = [];
+				chain.push(cur.clone());
+			}
+			if (inCur !== inNxt) {
+				const denom = s[i] - s[j];
+				if (Math.abs(denom) > 1e-9) {
+					const pt = cur.clone().lerp(nxt, s[i] / denom);
+					if (inCur) {
+						chain.push(pt);
+						rings.push(chain);
+						chain = null;
+					} else {
+						chain = [pt];
+					}
+				}
+			}
+		}
+		if (chain && chain.length >= 3) rings.push(chain);
+		return rings.filter(r => r.length >= 3 && this.polygonArea(r) > 1e-6);
+	}
+
+	// 多边形减去一个凸多边形：沿裁剪多边形的每条边依次切出「外侧」块（保留）与「内侧」块（继续裁），
+	// 剩下的内侧残余就是交集，丢弃。返回可能由多块组成的数组。
+	// 被裁的块允许是非凸的：每一刀用可分裂裁剪，内侧残余可能被切成多块，
+	// 因此残余以数组形式继续参与后面的边，外侧块彼此不重叠。
+	subtractConvex(poly, cutter) {
+		const c = this.cleanPoly(this.ensureCCW(cutter.slice()));
+		const pieces = [];
+		if (c.length < 3) return [this.ensureCCW(poly.slice())];
+		let remainings = [this.cleanPoly(this.ensureCCW(poly.slice()))];
+		for (let i = 0; i < c.length && remainings.length; i++) {
+			const a = c[i];
+			const b = c[(i + 1) % c.length];
+			const edge = b.clone().sub(a);
+			if (edge.lengthSq() < 1e-12) continue;
+			const inward = new THREE.Vector3(-edge.z, 0, edge.x);
+			const next = [];
+			remainings.forEach(rem => {
+				this.clipHalfPlaneSplit(rem, a, inward.clone().negate()).forEach(o => pieces.push(o));
+				this.clipHalfPlaneSplit(rem, a, inward).forEach(r => next.push(r));
+			});
+			remainings = next;
+		}
+		return pieces.filter(p => p.length >= 3 && this.polygonArea(p) > 1e-4);
+	}
+
+	// 从一组块里减掉一个裁剪体（裁剪体允许非凸）。
+	// 块与裁剪体都按需拆成凸块，凸减法才成立；包围盒不重叠、或只共边相接的直接跳过。
+	// 非凸裁剪体（带圆弧的转角件）若几乎盖满某块，直接丢掉整块，避免拆块数爆炸。
+	subtractFromPieces(pieces, cutter) {
+		const cb = this.polyBBox(cutter);
+		const convex = this.isConvexPoly(cutter);
+		const parts = (convex ? [cutter] : this.convexParts(cutter))
+			.map(poly => ({ poly, box: this.polyBBox(poly) }));
+		return pieces.reduce((acc, p) => {
+			if (!this.bboxOverlap(this.polyBBox(p), cb) || !this.hasAreaOverlap(p, cutter)) return acc.concat([p]);
+			if (!convex && this.coveredFraction(p, cutter) > 0.97) return acc;
+			// 凸减法只对凸块成立：被真正切到的非凸块（带圆弧的转角件）先拆成凸块，
+			// 否则减出来会自相重叠、出现细长碎边，挤出后就是闪面。
+			// 没被切到的非凸块保持整块，避免三角形数量成倍增长。
+			const self = this.isConvexPoly(p) ? [p] : this.convexParts(p);
+			return acc.concat(self.flatMap(q => {
+				const qb = this.polyBBox(q);
+				return parts.reduce((a, { poly, box }) =>
+					this.bboxOverlap(qb, box) && this.hasAreaOverlap(q, poly)
+						? a.concat(this.subtractConvex(q, poly))
+						: a.concat([q]), []);
+			}));
+		}, []);
+	}
+
+	// 共端点道路 ≥3 时，某个象限若正好是某条道路车身所在的方向，
+	// 这一块补件就没有意义：该区域已经被那条道路的路面 / 人行道占住，
+	// 补角件落上去只会变成穿进路面的网格。只有不含任何道路车身的扇区才允许生成。
+	//
+	// 判定用「半平面交集」：象限的两条边界是 A / B 的侧向线（perp * sA、perp * sB），
+	// 象限区域就是 {(x-P)·uA > 0} ∩ {(x-P)·uB > 0}，任何一条道路的车身方向
+	// （从 P 指向该段另一端）同时落在两个半平面内，这个象限就被占住。
+	// 不能用 atan2 的「短弧」角度区间判定：两条侧向线把平面分成四个象限，
+	// 短弧只覆盖其中两个，两个钝角象限会被整片漏判 —— 三等分 Y 型路口上
+	// 两条道路夹角很小的那个钝角象限里正躺着第三条道路，漏判后两对道路会在
+	// 同一块空地上各铺一层转角件，同高度共面抢深度，就是闪面和细长尖刺的来源。
+	quadrantBlockedByOtherRoad(A, B, P, sA, sB) {
+		if (this.roadCountAtPoint(P) < 3) return false;
+		const uA = A.perp.clone().multiplyScalar(sA);
+		const uB = B.perp.clone().multiplyScalar(sB);
+		const eps = 1e-4;
+		const inside = dir => dir.dot(uA) > eps && dir.dot(uB) > eps;
+		return this.segments.some(seg => {
+			if (seg === A || seg === B) return false;
+			const dirs = [];
+			if (seg.start.distanceTo(P) < 1e-3) {
+				dirs.push(seg.dir);
+			} else if (seg.end.distanceTo(P) < 1e-3) {
+				dirs.push(seg.dir.clone().negate());
+			} else {
+				// 从中间穿过的路段两个方向都占
+				const t = this.paramOn(seg, P);
+				if (t < 1e-3 || t > seg.length - 1e-3) return false;
+				if (Math.abs(this.lateralOn(seg, P)) > seg.halfW) return false;
+				dirs.push(seg.dir, seg.dir.clone().negate());
+			}
+			return dirs.some(inside);
+		});
+	}
+
+	// 判断多边形是否为凸多边形（subtractConvex 只对凸裁剪体成立）
+	isConvexPoly(poly) {
+		let sign = 0;
+		for (let i = 0; i < poly.length; i++) {
+			const a = poly[i];
+			const b = poly[(i + 1) % poly.length];
+			const c = poly[(i + 2) % poly.length];
+			const cross = (b.x - a.x) * (c.z - b.z) - (b.z - a.z) * (c.x - b.x);
+			if (Math.abs(cross) < 1e-9) continue;
+			const s = cross > 0 ? 1 : -1;
+			if (sign === 0) sign = s;
+			else if (sign !== s) return false;
+		}
+		return true;
+	}
+
+	// 把可能非凸的多边形拆成一组凸块（非凸时用耳切法拆成三角形）。
+	// 非凸多边形直接参与半平面裁剪时，Sutherland-Hodgman 在一刀切成两块的情况下
+	// 会沿裁剪线连出一条多余边，得到互相重叠的块；这些块铺在同一高度就会共面闪面。
+	// 先拆成三角形再裁，块与块之间天然不重叠。
+	triangulate(poly) {
+		const p = this.ensureCCW(poly.slice());
+		const idx = p.map((_, i) => i);
+		const tris = [];
+		let guard = idx.length * idx.length + 16;
+		while (idx.length > 3 && guard-- > 0) {
+			let cut = false;
+			for (let i = 0; i < idx.length; i++) {
+				const i0 = idx[(i + idx.length - 1) % idx.length];
+				const i1 = idx[i];
+				const i2 = idx[(i + 1) % idx.length];
+				const a = p[i0], b = p[i1], c = p[i2];
+				const cross = (b.x - a.x) * (c.z - b.z) - (b.z - a.z) * (c.x - b.x);
+				if (cross <= 1e-9) continue;
+				let ear = true;
+				for (let k = 0; k < idx.length; k++) {
+					const ik = idx[k];
+					if (ik === i0 || ik === i1 || ik === i2) continue;
+					const q = p[ik];
+					if (this.pointInPoly(q.x, q.z, [a, b, c])) { ear = false; break; }
+				}
+				if (!ear) continue;
+				tris.push([a.clone(), b.clone(), c.clone()]);
+				idx.splice(i, 1);
+				cut = true;
+				break;
+			}
+			if (!cut) break;
+		}
+		if (idx.length === 3) tris.push([p[idx[0]].clone(), p[idx[1]].clone(), p[idx[2]].clone()]);
+		return tris.filter(t => this.polygonArea(t) > 1e-4);
+	}
+
+	// 多边形包围盒，用于快速排除不可能相交的裁剪体（避免逐块裁剪时数量爆炸）
+	polyBBox(poly) {
+		let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+		poly.forEach(p => {
+			x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x);
+			z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z);
+		});
+		return { x0, x1, z0, z1 };
+	}
+
+	bboxOverlap(a, b, pad = 0.01) {
+		return a.x0 <= b.x1 + pad && a.x1 >= b.x0 - pad && a.z0 <= b.z1 + pad && a.z1 >= b.z0 - pad;
+	}
+
+	// 射线法判断点是否落在多边形内（多边形可能非凸）
+	pointInPoly(x, z, poly) {
+		let inside = false;
+		for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+			const a = poly[i];
+			const b = poly[j];
+			if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) inside = !inside;
+		}
+		return inside;
+	}
+
+	// 多边形的凸块分解（凸多边形直接返回自身，非凸的用耳切法拆成三角形）。
+	// 结果按多边形数组缓存：同一块会被反复当作裁剪体使用，重复三角化没有意义。
+	convexParts(poly) {
+		if (this.isConvexPoly(poly)) return [poly];
+		this._convexCache = this._convexCache || new WeakMap();
+		let parts = this._convexCache.get(poly);
+		if (!parts) {
+			parts = this.triangulate(poly);
+			this._convexCache.set(poly, parts);
+		}
+		return parts;
+	}
+
+	// 采样估算 poly 落在 cutter 内的比例。非凸裁剪体（带圆弧的转角件）没法直接做凸减法，
+	// 先用它判掉「几乎整块重合」的重复件，避免几十个三角形逐块相减。
+	coveredFraction(poly, cutter) {
+		const bb = this.polyBBox(poly);
+		const n = 9;
+		let total = 0;
+		let inside = 0;
+		for (let i = 1; i <= n; i++) {
+			for (let j = 1; j <= n; j++) {
+				const x = bb.x0 + (bb.x1 - bb.x0) * i / (n + 1);
+				const z = bb.z0 + (bb.z1 - bb.z0) * j / (n + 1);
+				if (!this.pointInPoly(x, z, poly)) continue;
+				total++;
+				if (this.pointInPoly(x, z, cutter)) inside++;
+			}
+		}
+		return total ? inside / total : 0;
+	}
+
+	// 两条线段是否在内部真正相交（只碰端点 / 共线贴边不算）。
+	segCross(a, b, c, d, eps) {
+		const o = (p, q, r) => (q.x - p.x) * (r.z - p.z) - (q.z - p.z) * (r.x - p.x);
+		const o1 = o(a, b, c);
+		const o2 = o(a, b, d);
+		const o3 = o(c, d, a);
+		const o4 = o(c, d, b);
+		if (Math.abs(o1) < eps || Math.abs(o2) < eps || Math.abs(o3) < eps || Math.abs(o4) < eps) return false;
+		return ((o1 > 0) !== (o2 > 0)) && ((o3 > 0) !== (o4 > 0));
+	}
+
+	// 点是否严格落在多边形内部（离每条边都至少 eps，落在边上的点算外部）。
+	// 射线法对「正好压在边上的点」判定不稳定，转角件的端点恰好压在条带端面上，
+	// 会被误判成重叠。
+	insideStrict(pt, poly, eps) {
+		if (!this.pointInPoly(pt.x, pt.z, poly)) return false;
+		for (let i = 0; i < poly.length; i++) {
+			const a = poly[i];
+			const b = poly[(i + 1) % poly.length];
+			const ex = b.x - a.x;
+			const ez = b.z - a.z;
+			const len2 = ex * ex + ez * ez;
+			let t = len2 > 0 ? ((pt.x - a.x) * ex + (pt.z - a.z) * ez) / len2 : 0;
+			t = Math.max(0, Math.min(1, t));
+			const dx = pt.x - (a.x + ex * t);
+			const dz = pt.z - (a.z + ez * t);
+			if (dx * dx + dz * dz < eps * eps) return false;
+		}
+		return true;
+	}
+
+	// 两块多边形是否存在「有面积的」重叠。共边相接（转角件的臂与条带端面、转角件内沿与
+	// 路缘圆弧）在 bbox 上是相交的，但实际重叠面积为 0；若按 bbox 判定就进凸减法分支，
+	// 非凸的圆弧转角件会被拆成几十个三角形再逐块相减，明明没切掉任何面积，
+	// 却留下几十道内部竖壁，路口外圈出现一圈发暗的接缝。
+	// 判定依据：顶点严格落入对方内部（含包含关系），或两边存在真正的边相交。
+	hasAreaOverlap(p, q) {
+		const eps = 1e-6;
+		const touch = 1e-4;
+		for (let i = 0; i < p.length; i++) if (this.insideStrict(p[i], q, touch)) return true;
+		for (let i = 0; i < q.length; i++) if (this.insideStrict(q[i], p, touch)) return true;
+		for (let i = 0; i < p.length; i++) {
+			const a = p[i];
+			const b = p[(i + 1) % p.length];
+			for (let j = 0; j < q.length; j++) {
+				if (this.segCross(a, b, q[j], q[(j + 1) % q.length], eps)) return true;
+			}
+		}
+		// 细长碎块的顶点可能全部贴在自己 / 对方的边界附近（顶点判定与边相交判定都不触发），
+		// 格点采样又会因为碎块太窄而整格跳过。重心在凸块内部，重心同时落在两块内部
+		// 就说明确实有面积重叠，用它兜底。
+		for (const [self, other] of [[p, q], [q, p]]) {
+			const c = this.polyCentroid(self);
+			if (c && this.insideStrict(c, self, touch) && this.insideStrict(c, other, touch)) return true;
+		}
+		// 顶点全落在对方边上的情形（转角件的臂正好压着条带端面、转角件内沿贴着路缘圆弧）
+		// 只能靠内部采样区分：交集 bbox 退化成一条线说明是共边相接，
+		// 交集 bbox 有厚度且采样点同时落在两块内部，才是真正的重叠。
+		const bp = this.polyBBox(p);
+		const bq = this.polyBBox(q);
+		const x0 = Math.max(bp.x0, bq.x0);
+		const x1 = Math.min(bp.x1, bq.x1);
+		const z0 = Math.max(bp.z0, bq.z0);
+		const z1 = Math.min(bp.z1, bq.z1);
+		if (x1 - x0 <= touch || z1 - z0 <= touch) return false;
+		const n = 7;
+		for (let i = 1; i <= n; i++) {
+			for (let j = 1; j <= n; j++) {
+				const x = x0 + (x1 - x0) * i / (n + 1);
+				const z = z0 + (z1 - z0) * j / (n + 1);
+				const pt = { x, z };
+				if (this.insideStrict(pt, p, touch) && this.insideStrict(pt, q, touch)) return true;
+			}
+		}
+		return false;
+	}
+
+	// 把待铺的块逐个减掉「已经铺过的块」，只保留真正空出来的部分。
+	// 两层同高度共面网格会互相抢深度，表现为闪面，所以任意两块占地都不允许重叠。
+	dedupePieces(pieces, existing) {
+		let list = pieces.map(p => this.cleanPoly(p)).filter(p => p.length >= 3 && this.polygonArea(p) > 1e-3);
+		existing.forEach(cutter => {
+			if (list.length) list = this.subtractFromPieces(list, cutter);
+		});
+		return list.map(p => this.cleanPoly(p)).filter(p => p.length >= 3 && this.polygonArea(p) > 1e-3);
+	}
+
+	// 铺一块人行道转角件：先减去所有「第三条道路」的占地，再逐块挤出。
+	// 避让后为空的块（整块落在别的道路路面上）直接丢弃。
+	// avoid 为额外必须让开的铺装（路口圆角沥青件）。
+	addSidewalkPolygon(poly, A, B, mat, h, P, avoid) {
+		// 共端点道路达到三条时，第三条道路的人行道条带会紧贴转角件外沿，
+		// 若仍按「车行道 + 人行道」的完整占地裁剪，转角件几乎被削光、路口外圈露出背景。
+		// 此时只避让对方的车行道，外沿交给扇区裁剪来收口。
+		const multi = !!P && this.roadCountAtPoint(P) >= 3;
+		let pieces = [this.ensureCCW(poly)];
+		this.segments.forEach(seg => {
+			// 两条道路共点的普通转角：转角件的内边界就是 A / B 的路缘线，
+			// 与这两条道路自己的车行道只共边、不重叠，减掉只会切出碎边，故跳过。
+			// 但多路路口（扇区）不行：条带被裁后转角件的内边界可能是两个路缘端点的
+			// 弦（sharp 收口），这条弦会横穿两条道路自己的车行道，不减就会有一块
+			// 抬高 0.15 m 的人行道压在路口沥青上（俯视就是路面缺一块）。
+			if ((seg === A || seg === B) && !multi) return;
+			pieces = this.subtractFromPieces(pieces, this.roadFootprint(seg, multi ? 0 : this.sidewalkWidth));
+		});
+		// 条带与已经铺下的补件都要让开：转角件只填真正空出来的缝隙，
+		// 这样路口处既不会出现两层人行道叠在一起闪面，也不会因为整块被挖掉而露出背景。
+		if (avoid && avoid.length) pieces = this.dedupePieces(pieces, avoid);
+		pieces = this.dedupePieces(pieces, this._swStrips || []);
+		// 三条及以上道路共端点时，各扇区的转角件本就互不重叠、只共边相接，
+		// 若仍逐块与「已铺转角件」做减法，圆弧/多边形在共边处的判定误差会触发凸减法，
+		// 把一整块干净的转角件拆成十几块三角形碎块，外圈收口呈锯齿状、留下缺口。
+		// 此时只避让条带与车行道，转角件之间按扇区自然拼接成连续外圈。
+		if (!multi) pieces = this.dedupePieces(pieces, this._swPieces || []);
+
+		pieces.forEach(p => {
+			// 已铺列表里保留原始块（可能是非凸的圆弧转角件），去重时按覆盖率判定即可，
+			// 若拆成几十个三角形登记，裁剪体的数量会成倍增长、逐块减法的时间爆炸。
+			this._swPieces.push(p.map(v => v.clone()));
+			this.addFlatMesh(this.createShapeGeometry(p, h, {
+				origin: A.start,
+				dir: A.dir,
+				perp: A.perp
+			}), mat, 'sidewalk_corner', h);
+		});
+	}
+
+	// L 型端点相接的外侧角：生成包裹两条道路外侧人行道的转角件。
+	// 参考城市天际线（Cities: Skylines）的交叉口圆角：内边界是贴着两条路缘的圆角曲线，
+	// 两端落在路缘端头、切线平行于路缘；外边界沿法线等宽外扩 sw，
+	// 因此转角处人行道带宽与直线段完全一致，两端切口与条带端面平齐、无缝。
+	addSidewalkLCorner(A, B, P, sA, sB, aIn, aOut, bIn, bOut, mat, sw, h) {
+		if (A.halfW <= 1e-6 || B.halfW <= 1e-6) return;
+
+		// 内边界与路面补角用的是同一条曲线，保证人行道内沿紧贴路面外沿。
+		const curve = this.getCornerCurve(A, B, P, sA, sB, 0, 0);
+
+		let poly, avoid = null;
+		// 内边界必须与路面补角完全一致，否则两者会互相咬进一小条：人行道抬高 0.15 m，
+		// 咬进去就是盖在路面上的细长重叠面；两条近乎平行的边界再触发逐块凸减法，
+		// 就会切出一串细长碎边，渲染成小尖刺 / 黑缝。
+		// 臂（P + 侧向 * 半宽 ~ P + 侧向 * (半宽 + sw)）正好是两侧条带的端面，
+		// 因此转角件与条带、路面补角都只共边、不重叠。
+		// 三条及以上道路共端点（三等分 Y 型路口）同样走这套：每个空扇区各铺一块，
+		// 扇区之间被道路车行道隔开，天然互不重叠。
+		if (curve.sharp) {
+			// 缓弯（两条道路夹角 120°~180°）时内边界曲率半径远小于人行道宽度，
+			// 沿法线外扩会自交，画出三角形尖刺。此时内边界直接取两个路缘端点，
+			// 外边界沿两条人行道外沿走，用四边形 / 五边形收口。
+			// 臂必须与两侧条带的端面完全重合：条带在路口端是按垂直于本段的方向切口、
+			// 止于端点参数（起点 t=0 / 终点 t=length），因此内沿端点取 P + aIn*perp、
+			// 外沿端点取 P + aOut*perp。若改用圆弧切点（curve.ta / curve.tb，参数在端点之内），
+			// 转角件的臂会缩回到条带内部、整块压住条带端头，去重时被切成几十块碎片。
+			const iA = this.sidePoint(P, A, aIn);
+			const iB = this.sidePoint(P, B, bIn);
+			const oA = this.sidePoint(P, A, aOut);
+			const oB = this.sidePoint(P, B, bOut);
+			// 两条人行道外沿的交点就是转角的「斜接角」：只有把转角件补到这个点，
+			// 外圈才是一条连续的路缘线；只连 oA-oB 会在外侧留一个三角形缺口（露出背景）。
+			const X = this.linePoint(oA, A.dir, oB, B.dir);
+			// 斜接臂长随「两条外沿夹角 θ」急剧放大：臂长 = d·cot(θ/2)，d = halfW + sw。
+			// θ = 90° 时臂长正好等于 d（正常转角），θ = 20° 时臂长 5.7d（实测 51 m），
+			// 斜接点会被甩到几十米外，路口外侧多出一整块巨大的人行道尖刺（多余构件），
+			// 还会盖住相邻道路。这里用「臂长 / 转角尺寸」的比值判定，与路宽、人行道宽都无关：
+			// 比值 ≤ 2（θ ≥ 53°）用斜接收口，更尖的扇区退化为直线斜切，不让外沿无限外延。
+			const dA = oA.distanceTo(P);
+			const dB = oB.distanceTo(P);
+			const miter = X
+				&& dA > 1e-6 && dB > 1e-6
+				&& X.distanceTo(oA) <= dA * 2
+				&& X.distanceTo(oB) <= dB * 2
+				&& X.distanceTo(P) > dA
+				&& X.distanceTo(P) > dB;
+			// 顶点必须沿转角的真实边界走一圈：A 的内沿端点 → A 的外沿端点 → 斜接角 →
+			// B 的外沿端点 → B 的内沿端点，再回到起点。
+			// 写成 [iA, iB, oB, oA] 是自交的蝴蝶结四边形，挤出后顶面三角化会把这块区域
+			// 撕成两半，转角处就会出现 V 形缺口和尖角。
+			poly = this.ensureCCW(miter
+				? [iA, oA, X, oB, iB]
+				: [iA, oA, oB, iB]);
+			// 直线收口的内边是两个路缘端点的连线，而路面补角是向外鼓起的圆角，
+			// 弦与圆弧之间那块是沥青路面。转角件必须把这块让出来，否则人行道
+			// 会整块盖在路口圆角上（人行道抬高 0.15 m，等于路口处穿入路面）。
+			avoid = this._cwPieces || null;
+		} else {
+			// 采样步数必须与路面补角（addCarriagewayCorner 的 steps=16）一致：
+			// 两条折线若用不同步数逼近同一条曲线，中间会错开一个弦高（约 2 cm），
+			// 人行道内沿与路面圆角互相咬进一小条，共面判定变成「有面积重叠」，
+			// 非凸的圆弧转角件随即被拆成几十个三角形逐块相减（实测 280 块碎片）。
+			const steps = 16;
+			const innerPts = this.sampleCornerCurve(curve, steps);
+			const outerPts = this.offsetCurve(innerPts, sw, P);
+			// 外沿两端必须精确落在条带端面的外端点（P + 侧向 * (半宽 + 人行道宽)）：
+			// 曲线法线外扩是按「相邻采样点的弦」求法线的，端点法线与真实切向差半个采样步角，
+			// 外扩后端点会偏出十几厘米，转角件的臂与条带端面之间就留下一条三角缝隙 / 尖刺。
+			outerPts[0] = this.sidePoint(P, A, aOut);
+			outerPts[outerPts.length - 1] = this.sidePoint(P, B, bOut);
+			// 内边就是路缘圆弧本身，与路面补角只共边、不重叠，无需额外让开。
+			poly = [...innerPts, ...outerPts.reverse()];
+		}
+
+		this.addSidewalkPolygon(poly, A, B, mat, h, P, avoid);
+	}
+
+	// 车道线：车道分隔线 + 边缘线，交叉口处裁剪
+	// 涂料不再是逐段 BoxGeometry：每条线只生成一块贴合路面宽度的平面条带，
+	// 虚线断口 / 双线间距 / 线宽抗锯齿全部由 TSL 材质按 UV 计算。
+	createLaneLines() {
+		this.segments.forEach(seg => {
+			const cfg = seg.laneLine;
+			const holes = seg.crosswalkRanges || [];
+			this.getDividerOffsets(seg).forEach(offset => {
+				// 每条分隔线按自身偏移单独裁剪，斜交时才不会伸进路口沥青面；
+				// 再挖掉斑马线区间，分隔线止于斑马线边缘而不是压在白条上
+				const ranges = this.subtractRanges(this.getFreeRanges(seg, offset), holes);
+				ranges.forEach(r => this.drawPaintLine(seg, offset, r, cfg, cfg.style));
+			});
+
+			if (cfg.edge) {
+				const edgeStyle = cfg.edgeStyle || 'solid';
+				// 边线与人行道一致，按侧向裁剪：L 型转角外侧保留到道路端点，
+				// 末端正好落在转角圆弧的起点；内侧只压到交叉道路的路缘（半宽）。
+				// 双线边线（参考图路缘处的两条细白线）逐条按自身偏移裁剪。
+				// paintBandHalf 为抗锯齿把条带做得比线宽略宽（实线多 0.08 m），
+				// 若仍按「线中心内缩半个线宽」摆放，条带外沿会越过路缘 8 cm、压到人行道内沿；
+				// 因此实线边线按条带半宽内缩，外沿正好落在路缘上（双线本身已内缩，保持原样）。
+				const ew = cfg.edgeWidth != null ? cfg.edgeWidth : cfg.width;
+				const minInset = this.paintBandHalf(ew, edgeStyle);
+				this.edgeInsets(cfg).forEach(inset => {
+					const off = Math.max(inset, minInset);
+					const outer = seg.halfW - off;
+					const inner = -(seg.halfW - off);
+					const sideOpts = { sideOnly: true, onlyCarriageway: true };
+					this.getFreeRanges(seg, outer, 0, sideOpts).forEach(r => this.drawPaintLine(seg, outer, r, cfg, edgeStyle, true));
+					this.getFreeRanges(seg, inner, 0, sideOpts).forEach(r => this.drawPaintLine(seg, inner, r, cfg, edgeStyle, true));
+				});
+			}
+		});
+	}
+
+	// 从绘制区间中挖掉被覆盖的区间（斑马线压住分隔线处）
+	subtractRanges(ranges, holes) {
+		if (!holes || !holes.length) return ranges;
+		const result = [];
+		ranges.forEach(r => {
+			let pieces = [{ t0: r.t0, t1: r.t1 }];
+			holes.forEach(h => {
+				pieces = pieces.reduce((acc, p) => {
+					if (h.t1 <= p.t0 + 1e-6 || h.t0 >= p.t1 - 1e-6) {
+						acc.push(p);
+						return acc;
+					}
+					if (h.t0 > p.t0 + 1e-6) acc.push({ t0: p.t0, t1: h.t0 });
+					if (h.t1 < p.t1 - 1e-6) acc.push({ t0: h.t1, t1: p.t1 });
+					return acc;
+				}, []);
+			});
+			pieces.forEach(p => result.push(p));
+		});
+		return result;
+	}
+
+	// 边线的内缩量列表（相对车行道边缘，米）：外线内缩半个线宽；
+	// 双线时再加一条内线，间距至少 1.2 倍线宽，任何线宽下两条线都不会粘连。
+	edgeInsets(cfg) {
+		const ew = cfg.edgeWidth != null ? cfg.edgeWidth : cfg.width;
+		const insets = [ew / 2];
+		if (cfg.edgeDouble) insets.push(ew / 2 + Math.max(cfg.edgeSpacing, ew * 1.2));
+		return insets;
+	}
+
+	// 涂料条带的半宽（米）：比实际线宽略宽一点，让边缘抗锯齿发生在条带内部，
+	// 而不是正好压在几何边界上被裁掉半个像素。双线的两条细线分别落在 ±0.7 倍线宽处、
+	// 各自半宽 0.2 倍线宽，外沿到 0.9 倍线宽，因此条带取 0.95 倍。
+	paintBandHalf(width, style) {
+		return style === 'double' ? width * 0.95 : width * 0.5 + 0.08;
+	}
+
+	// 沿路段铺一块涂料条带：u 沿行车方向（米），v 沿路宽方向、以 center 所在线为 0（米），
+	// 与 createPaintMaterial / createCrosswalkMaterial 的 UV 约定一一对应。
+	addPaintBand(seg, center, along, half, mat, name, order) {
+		const corners = this.bandCorners(seg, center, along, half);
+		this.addPaintMesh(
+			this.createQuadGeometry(corners, [0, -half, along, -half, along, half, 0, half]),
+			mat, name, order
+		);
+	}
+
+	// 铺一条车道线 / 边线的可见区间
+	drawPaintLine(segment, offset, range, cfg, style, isEdge = false) {
+		const t0 = Math.max(range.t0, 0);
+		const t1 = Math.min(range.t1, segment.length);
+		if (t1 - t0 <= 1e-6) return;
+
+		const color = isEdge ? (cfg.edgeColor || cfg.color) : cfg.color;
+		const width = isEdge ? (cfg.edgeWidth != null ? cfg.edgeWidth : cfg.width) : cfg.width;
+		const mat = this.createPaintMaterial(color, style, width, cfg.dashLength, cfg.gapLength);
+		const half = this.paintBandHalf(width, style);
+		const center = this.atPoint(segment, (t0 + t1) / 2, offset);
+
+		this.addPaintBand(segment, center, t1 - t0, half, mat, `laneLine_${segment.id}`, 2);
+	}
+
+	// 路口斑马线：在每条道路的每个路口端铺一条横跨整条车行道的条带，
+	// 条带 u 轴沿行车方向、v 轴沿路宽，条纹由 createCrosswalkMaterial 的 gridLine
+	// 沿 v 轴周期生成，因此白条与行车方向平行、横向等宽等距；两端让出 CROSSWALK_GAP。
+	createCrosswalks() {
+		const mat = this.createCrosswalkMaterial();
+		this.segments.forEach(seg => {
+			seg.crosswalkRanges.forEach(range => {
+				const t0 = Math.max(range.t0, 0);
+				const t1 = Math.min(range.t1, seg.length);
+				if (t1 - t0 <= 1e-6) return;
+
+				const center = this.atPoint(seg, (t0 + t1) / 2, 0);
+				const along = t1 - t0;
+				const half = seg.halfW;
+
+				// 斑马线画在车道线之上：即使边线一路延伸到路缘，也不会在白条上留缝
+				this.addPaintBand(seg, center, along, half, mat, `crosswalk_${seg.id}`, 3);
+			});
+		});
+	}
+
+	// 车道分隔线的偏移（相对中心线）：按车道等分，跳过两侧边线
+	getDividerOffsets(seg) {
+		const offsets = [];
+		for (let i = 1; i < seg.laneCount; i++) offsets.push(-seg.halfW + i * seg.laneWidth);
+		return offsets;
+	}
+
+	// 转角处的车道线连接：把两条道路的车道分隔线沿转角连起来。
+	// 车道数相同一对一；车道数不同时按同一侧的比例映射（四车道 3 条汇到两车道 1 条）。
+	createLaneConnections() {
+		const joints = [];
+
+		this.forEachRoadPair((A, B, P, ta, tb) => {
+			// 只有两条道路都在此收尾/起始（L 型转角）才需要跨转角连接分隔线
+			if (this.endSignAt(A, ta) === 0 || this.endSignAt(B, tb) === 0) return;
+			// 三条及以上道路共端点（三等分 Y 型路口）：两两之间的连接曲线会在路口中央
+			// 互相交叉成 X 形，也没有「同一条车道」可对应，属于多余涂料，直接不画；
+			// 分隔线在路口边界处收口，路口内保持纯沥青面。
+			if (this.roadCountAtPoint(P) >= 3) return;
+			joints.push({
+				A, B, ta, tb,
+				// 与 getFreeRanges 一致：真实路口退到人行道外沿，折线拐点只退到路缘
+				halfA: B.totalWidth / 2,
+				halfB: A.totalWidth / 2
+			});
+		});
+
+		// 折线拐点等价于端点相接的 L 型转角，只退到交叉段路缘（半宽）。
+		// 但该点若是三条及以上道路共端点的路口（三等分 Y 型），拐点本身就是路口中心，
+		// 这里的连接线只会变成一条斜穿路口的短划，与上面两两之间的连接一样属于多余涂料，
+		// 必须同样跳过，否则路口中央会残留一条交叉车道线。
+		this.chainJoints.forEach(({ A, B, P }) => {
+			if (this.roadCountAtPoint(P) >= 3) return;
+			joints.push({ A, B, ta: A.length, tb: 0, halfA: B.halfW, halfB: A.halfW });
+		});
+
+		joints.forEach(joint => this.connectJointDividers(joint));
+	}
+
+	connectJointDividers({ A, B, ta, tb, halfA, halfB }) {
+		const offA = this.getDividerOffsets(A);
+		const offB = this.getDividerOffsets(B);
+		if (!offA.length || !offB.length) return;
+
+		// 以两条道路横向方向的合成轴排序，把「同一侧」的分隔线配成一对，
+		// 这样连接曲线互不交叉；车道数不同时，多的一方逐条映射到少的一方。
+		const axis = A.perp.clone().add(B.perp);
+		if (axis.lengthSq() < 1e-8) axis.copy(A.perp);
+		axis.normalize();
+		const sA = Math.sign(A.perp.dot(axis)) || 1;
+		const sB = Math.sign(B.perp.dot(axis)) || 1;
+		const listA = offA.slice().sort((x, y) => (x - y) * sA);
+		const listB = offB.slice().sort((x, y) => (x - y) * sB);
+
+		const useA = listA.length >= listB.length;
+		const big = useA ? listA : listB;
+		const small = useA ? listB : listA;
+		const ratio = small.length > 1 ? (small.length - 1) / (big.length - 1) : 0;
+
+		for (let i = 0; i < big.length; i++) {
+			const j = small.length > 1 ? Math.round(i * ratio) : 0;
+			const oA = useA ? big[i] : small[j];
+			const oB = useA ? small[j] : big[i];
+			const pA = this.getJointDividerPoint(A, B, ta, oA, halfA);
+			const pB = this.getJointDividerPoint(B, A, tb, oB, halfB);
+			if (!pA || !pB) continue;
+			this.drawJointDivider(A, B, pA, pB, A.laneLine);
+		}
+	}
+
+	// 分隔线在转角处的端点：与 getFreeRanges 用同一套裁剪边界，
+	// 保证连接曲线与直线段分隔线的端点严丝合缝。
+	getJointDividerPoint(seg, cross, t, offset, half) {
+		const int = { t, crossRoad: cross, point: this.atPoint(seg, t, 0) };
+		let band = this.getCrossBandRange(seg, int, offset, half);
+		if (!band) return null;
+		band = this.clampBandToCrossBody(seg, int, offset, band);
+		const margin = 0.5;
+		// 转角在本路段起点一侧时，直线段从裁剪区间上端开始；在终点一侧时在下端结束
+		const atStart = t <= seg.length / 2;
+		const tt = atStart
+			? Math.max(0, band[1] + margin)
+			: Math.min(seg.length, band[0] - margin);
+		return this.atPoint(seg, tt, offset);
+	}
+
+	// 沿转角绘制一条连接分隔线：控制点取两条分隔线的交点，两端切线平行于各自道路，
+	// 因此与直线段分隔线首尾相接；线宽 / 双线 / 虚线同样由 createPaintMaterial 生成。
+	drawJointDivider(A, B, p0, p1, cfg) {
+		const ctrl = this.linePoint(p0, A.dir, p1, B.dir);
+		// 两条分隔线平行（理论上不会出现）时退化为直线连接
+		const pts = ctrl ? this.sampleCornerCurve({ ta: p0, tb: p1, ctrl }, 24) : [p0.clone(), p1.clone()];
+		// 单线 / 双线 / 虚线都在材质里区分，这里只铺一条带宽足够的条带
+		this.drawPaintRibbon(pts, cfg.width, cfg.color, cfg.style, cfg, 'laneLine_joint');
+	}
+
+	update(options = {}) {
+		if (options.roadData) this.roadData = options.roadData;
+		if (options.laneLine) this.laneLine = Object.assign({}, this.laneLine, options.laneLine);
+		if (options.sidewalkWidth != null) this.sidewalkWidth = options.sidewalkWidth;
+		if (options.sidewalkHeight != null) this.sidewalkHeight = options.sidewalkHeight;
+		this.build();
+	}
+
+	dispose() {
+		this.group.traverse(obj => {
+			if (obj.geometry) obj.geometry.dispose();
+		});
+		Object.values(this.materialCache).forEach(m => m.dispose());
+		this.materialCache = {};
+	}
+}

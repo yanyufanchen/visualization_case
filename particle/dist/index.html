@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>粒子案例库 · Three.js r187 + Particle Fluids</title>
+    <script type="module" crossorigin src="/assets/index-B1riB3bD.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CNEKSOun.css">
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <h1>粒子案例库</h1>
+          <p>Three.js <span>r187</span> · threejs-particle-fluids</p>
+        </div>
+        <nav class="case-list" id="case-list"></nav>
+        <div class="sidebar-foot">
+          <span class="dot" id="gpu-dot"></span>
+          <span id="gpu-text">正在检测 WebGPU…</span>
+        </div>
+      </aside>
+
+      <main class="stage" id="stage">
+        <canvas id="scene-canvas"></canvas>
+        <canvas id="freeze-canvas" class="freeze-canvas hidden"></canvas>
+
+        <div class="hud">
+          <div class="hud-head">
+            <span class="hud-index" id="hud-index">01</span>
+            <div class="hud-titles">
+              <h2 id="hud-title">—</h2>
+              <p id="hud-desc">—</p>
+            </div>
+          </div>
+          <div class="hud-stats">
+            <span id="hud-fps">-- FPS</span>
+            <span id="hud-info">--</span>
+          </div>
+        </div>
+
+        <div class="hint" id="hint">拖拽旋转 · 滚轮缩放 · 方向键切换案例</div>
+
+        <div class="overlay" id="overlay">
+          <div class="overlay-card">
+            <h3 id="overlay-title">正在初始化 WebGPU…</h3>
+            <p id="overlay-text">首次加载会编译着色器，请稍候</p>
+            <div class="overlay-meter" id="overlay-meter">
+              <div class="overlay-track">
+                <span class="overlay-fill" id="overlay-fill"></span>
+              </div>
+              <div class="overlay-meter-meta">
+                <span id="overlay-stage">WebGPU</span>
+                <span id="overlay-percent">0%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+  </body>
+</html>
