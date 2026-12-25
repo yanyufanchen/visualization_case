@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createRider } from './rider.js';
+import { createSwordsman } from './swordsman.js';
 
 const SAMPLES = 46;
 const SIDES = 14;
@@ -489,8 +489,13 @@ export function createDragon() {
     legs.push({ holder, joint, paw, front, side, index: i });
   }
 
-  const rider = createRider();
-  rider.group.scale.setScalar(1.28);
+  /* 骑手直接复用图鉴里的「侠客 · 男」：与地面上的玩家是同一套几何、材质与骨架，
+   * 只是强制播放骑乘姿态，所以上龙后造型与地面上完全一致（含当前装扮与佩剑）。
+   * 坐姿基准用侠客胯高（MEASURE.hip = 0.92）乘缩放，保证臀部正好落在龙背上方。 */
+  const RIDER_SCALE = 1.28;
+  const RIDER_HIP = 0.92 * RIDER_SCALE;
+  const rider = createSwordsman();
+  rider.group.scale.setScalar(RIDER_SCALE);
   group.add(rider.group);
 
   const spine = [];
@@ -619,7 +624,7 @@ export function createDragon() {
     const rs = 0.3;
     const ridx = Math.min(SAMPLES - 1, Math.round(rs * (SAMPLES - 1)));
     const rr = updateFrame(ridx, time);
-    riderPos.copy(spine[ridx]).addScaledVector(binormal, rr * 0.9 - 1.08);
+    riderPos.copy(spine[ridx]).addScaledVector(binormal, rr + 0.05 - RIDER_HIP);
     basisZ.copy(tangent);
     basisY.copy(binormal);
     basisX.crossVectors(basisY, basisZ).normalize();

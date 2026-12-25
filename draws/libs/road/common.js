@@ -18,16 +18,16 @@ export function installPlugins(target, plugins) {
 }
 
 // 混凝土伸缩缝周期（米），与 roadPlotBuilder 保持一致
-export const CONCRETE_JOINT_PERIOD = 1.2;
+export const CONCRETE_JOINT_PERIOD = 1.2; // 混凝土伸缩缝周期（米）
 
 // 斑马线参数（参考图1 红色标注）：条纹与行车方向平行（长轴沿行车方向铺满斑马线深度），
 // 沿路宽方向均匀重复：条纹周期 1.2m、半宽 0.3m（白条 0.6m + 间隙 0.6m），
 // 沿行车方向总深度 4.2m，与路口沥青面留出 CROSSWALK_GAP。
-export const CROSSWALK_STRIPE_PERIOD = 1.2;
-export const CROSSWALK_STRIPE_HALF = 0.3;
-export const CROSSWALK_LENGTH = 4.2;
+export const CROSSWALK_STRIPE_PERIOD = 1.2;	// 斑马线条纹周期（米）
+export const CROSSWALK_STRIPE_HALF = 0.3; // 斑马线条纹半宽（米）
+export const CROSSWALK_LENGTH = 4.2; // 斑马线总深度（米）
 // 斑马线与路口沥青面之间的让距（米）
-export const CROSSWALK_GAP = 0.6;
+export const CROSSWALK_GAP = 0.6; // 斑马线与路口沥青面之间的让距（米）
 // 斑马线涂料颜色（参照图的暖白）
 export const CROSSWALK_COLOR = '#dedbd1';
 
@@ -78,7 +78,7 @@ export const DEFAULT_LANE_LINE = {
 };
 
 // 单车道默认宽度（米）：道路类型只决定车道数，车道宽度全局统一
-export const DEFAULT_LANE_WIDTH = 5;
+export const DEFAULT_LANE_WIDTH = 3.5;
 
 // 道路类型默认值：车道数 + 单车道宽度
 export const DEFAULT_ROAD_TYPE = {

@@ -151,6 +151,8 @@ html,body{margin:0;height:100%;background:#08131a;overflow:hidden;color:var(--pa
 .chRow{display:flex;gap:10px;justify-content:space-between;color:#cfc09a}
 .chRow b{font-weight:500;color:#f4e6c4}
 .chRow.gear{color:#a9b8a9}
+.chRow.gear b{pointer-events:auto;cursor:pointer;border-bottom:1px dashed #7c857a88}
+.chRow.gear b:hover{color:#ffeecb;border-bottom-color:#e6c78e}
 
 #skillBar{position:fixed;left:50%;bottom:max(3.4%,16px);transform:translateX(-50%);z-index:9;
   display:flex;gap:10px;align-items:flex-end;transition:opacity .35s,transform .35s}
@@ -185,6 +187,25 @@ html,body{margin:0;height:100%;background:#08131a;overflow:hidden;color:var(--pa
   transition:opacity .55s,transform .55s}
 @keyframes toastIn{to{opacity:1;transform:translateY(0)}}
 
+#rewardCard{position:fixed;right:max(2.6%,16px);bottom:max(3.4%,16px);z-index:12;
+  width:min(258px,68vw);padding:12px 14px 13px;border-radius:3px;
+  background:radial-gradient(circle at 82% 0%,#24424af2,#0a1519f5);
+  border:1px solid #e6c78e77;box-shadow:0 12px 30px #00000099,inset 0 0 16px #e6c78e14;
+  opacity:0;transform:translateY(16px) scale(.97);pointer-events:none;
+  transition:opacity .32s,transform .32s}
+#rewardCard.show{opacity:1;transform:translateY(0) scale(1);pointer-events:auto}
+#rewardCard .rcTag{font-size:10px;letter-spacing:.32em;color:#c8b894}
+#rewardCard .rcTitle{margin-top:5px;font-size:15px;letter-spacing:.14em;color:#ffeecb}
+#rewardCard .rcName{margin-top:6px;font-size:12px;letter-spacing:.2em;color:#e6c78e}
+#rewardCard .rcHint{margin-top:8px;font-size:10.5px;line-height:1.6;letter-spacing:.08em;color:#8ea1a4}
+#rewardCard .rcBtns{margin-top:11px;display:flex;gap:8px}
+#rewardCard .rcBtns button{flex:1;padding:7px 0;border-radius:2px;cursor:pointer;
+  font-family:inherit;font-size:12px;letter-spacing:.18em;color:#ffeecb;
+  background:#132730;border:1px solid #d9b16666;transition:background .18s,border-color .18s}
+#rewardCard .rcBtns button:hover{background:#1b3540;border-color:#e8cf9a99}
+#rewardCard .rcBtns button.ghost{color:#b6a887;border-color:#7c857a55}
+#rewardCard .rcBtns button.ghost:hover{background:#16232a;border-color:#9aa6a066}
+
 #levelBanner{position:fixed;left:50%;top:34%;transform:translate(-50%,-10px);z-index:11;text-align:center;
   pointer-events:none;opacity:0;transition:opacity .45s,transform .45s;text-shadow:0 3px 26px #000}
 #levelBanner.show{opacity:1;transform:translate(-50%,0)}
@@ -196,12 +217,87 @@ html,body{margin:0;height:100%;background:#08131a;overflow:hidden;color:var(--pa
 #hurtFlash.on{animation:hurtPulse .55s ease-out}
 @keyframes hurtPulse{0%{opacity:0}18%{opacity:.85}100%{opacity:0}}
 
+#codex{position:fixed;inset:0;margin:auto;width:min(1180px,92vw);height:min(720px,84vh);
+  max-width:none;max-height:none;padding:0;border-radius:3px;overflow:hidden;
+  border:1px solid #d9b166a6;outline:1px solid #d9b16633;outline-offset:5px;
+  background:linear-gradient(168deg,#0d1d23f5,#060f14fa);color:var(--paper);
+  box-shadow:0 32px 86px #000000b8,inset 0 1px 0 #f6e6bf1f,inset 0 0 70px #d9b1660f}
+#codex[open]{display:block}
+/* 遮罩只用纯色渐变，不加 backdrop-filter：Chromium 里它作用在 dialog::backdrop
+ * 上本来就不可靠，而且会逐帧把背后的图层快照成纹理，图层一更新就可能闪出空白帧 */
+#codex::backdrop{background:radial-gradient(circle at 50% 40%,#071319e0,#02070af7)}
+/* 弹窗打开期间摘掉 HUD 面板的 backdrop-filter。
+ * 这些面板是 position:fixed 却不在 top layer，带模糊就会被合成器单独提到一层；
+ * 弹窗（showModal）在 top layer，两者的合成顺序偶发错乱，就会闪出一帧主界面 UI。
+ * 关掉模糊后这层独立合成消失；面板底色本来就接近不透明（#0f2126e8），观感几乎无差 */
+body.codex-open .dock,body.codex-open #combatHud{backdrop-filter:none}
+/* 描边：面板外一圈细线（outline）之内，再压四段金色角线，形成双线画框 */
+#codex::before{content:"";position:absolute;inset:5px;z-index:3;pointer-events:none;opacity:.6;
+  background:
+    linear-gradient(#f0d9a8,#f0d9a8) 0 0/26px 1px no-repeat,
+    linear-gradient(#f0d9a8,#f0d9a8) 0 0/1px 26px no-repeat,
+    linear-gradient(#f0d9a8,#f0d9a8) 100% 0/26px 1px no-repeat,
+    linear-gradient(#f0d9a8,#f0d9a8) 100% 0/1px 26px no-repeat,
+    linear-gradient(#f0d9a8,#f0d9a8) 0 100%/26px 1px no-repeat,
+    linear-gradient(#f0d9a8,#f0d9a8) 0 100%/1px 26px no-repeat,
+    linear-gradient(#f0d9a8,#f0d9a8) 100% 100%/26px 1px no-repeat,
+    linear-gradient(#f0d9a8,#f0d9a8) 100% 100%/1px 26px no-repeat}
+#codexHead{position:absolute;left:0;right:0;top:0;height:64px;display:flex;align-items:center;
+  justify-content:center;gap:22px;border-bottom:1px solid #d9b16633;
+  background:linear-gradient(#0a161bd9,transparent);letter-spacing:.4em;font-size:15px;color:#f7e7bd}
+#codexHead span{font-size:11px;letter-spacing:.24em;color:#b6a887}
+#codexMenu{position:absolute;left:22px;top:86px;bottom:34px;width:min(20vw,232px);display:grid;
+  align-content:start;gap:10px;overflow:auto;padding-right:4px}
+#codexMenu .mt{font-size:12px;letter-spacing:.3em;color:#c9b283}
+#codexMenu .msep{height:1px;background:linear-gradient(90deg,#d9b16655,transparent)}
+#codexTabs{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+#codexTabs button{padding:6px 4px;font:inherit;font-size:12px;letter-spacing:.14em;
+  background:#ffffff08;border:1px solid #d9b16626;color:#ecdcb4;border-radius:2px;cursor:pointer}
+#codexTabs button:hover{border-color:#e0c48e88}
+#codexTabs button.on{background:#d9b16626;border-color:#e0c48e99;color:#fff3cf}
+#codexList{display:grid;gap:3px}
+#codexList button{text-align:left;padding:5px 8px;font:inherit;font-size:12px;letter-spacing:.1em;
+  background:#ffffff08;border:1px solid #d9b16626;color:#ecdcb4;border-radius:2px;cursor:pointer}
+#codexList button:hover,#codexList button.on{background:#d9b16626;border-color:#e0c48e88;color:#fff3cf}
+#codexStats{display:grid;gap:4px;font-size:11.5px;color:#cdbf9c;letter-spacing:.1em}
+#codexStats span{display:flex;justify-content:space-between;gap:8px}
+#codexStats em{font-style:normal;color:#9fb2ac}
+#codexStats b{font-weight:500;color:#f2e3bd}
+#codexStage{position:absolute;left:calc(min(20vw,232px) + 34px);right:34px;top:86px;bottom:34px;
+  overflow:hidden;border:1px solid #d9b16655;
+  background:radial-gradient(circle at 50% 36%,#1a2a2c,#0a1418)}
+#codexCanvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+#codexCanvas.drag{cursor:grabbing}
+#codexPoses{position:absolute;left:18px;top:16px;display:flex;gap:6px;flex-wrap:wrap;max-width:70%}
+#codexPoses[hidden]{display:none}
+#codexPoses button{padding:6px 12px;font:inherit;font-size:11.5px;letter-spacing:.12em;
+  background:#0d1d22cc;border:1px solid #d9b16644;color:#e4d3ac;border-radius:2px;cursor:pointer}
+#codexPoses button:hover{border-color:#e0c48e88}
+#codexPoses button.on{border-color:#e0c48e99;color:#fff3cf;background:#d9b16626}
+#codexInfo{position:absolute;left:20px;bottom:54px;max-width:min(56%,430px);display:grid;gap:4px;
+  pointer-events:none}
+#codexInfo b{font-size:15px;letter-spacing:.2em;color:#fff3cf;text-shadow:0 2px 12px #000}
+#codexInfo span{font-size:11.5px;line-height:1.7;letter-spacing:.08em;color:#a9bcb6;text-shadow:0 2px 10px #000}
+#codexSpin{position:absolute;right:18px;bottom:16px;padding:6px 14px;font:inherit;font-size:11.5px;
+  letter-spacing:.14em;background:#0d1d22cc;border:1px solid #d9b16644;color:#e4d3ac;
+  border-radius:2px;cursor:pointer}
+#codexSpin.on{border-color:#e0c48e99;color:#fff3cf;background:#d9b16622}
+#codexClose{position:absolute;right:22px;top:16px;width:38px;height:38px;font-size:18px;
+  background:#0d1d22;border:1px solid #d9b16666;color:#f6e7c2;border-radius:2px;cursor:pointer}
+#codexTip{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);font-size:11px;
+  letter-spacing:.24em;color:#8fa39f}
+
 @media(max-width:820px){
   #bearingWrap{width:60vw}
   #docks{width:min(196px,52vw)}
   #brand i{display:none}
   #atlasMenu{display:none}
   #sheetWrap{left:18px;right:18px}
+  #codexMenu{display:none}
+  #codexStage{left:18px;right:18px}
+  #codexInfo{max-width:70%}
+  #codexPoses{left:12px;top:12px;gap:4px;max-width:88%}
+  #codexPoses button{padding:5px 9px;font-size:10.5px;letter-spacing:.08em}
   .act{width:54px;height:54px}
   #combatHud{top:max(9%,66px);width:min(196px,54vw)}
   .skill{width:56px;height:56px}
@@ -225,7 +321,7 @@ html,body{margin:0;height:100%;background:#08131a;overflow:hidden;color:var(--pa
   #hint{max-width:min(44vw,190px);font-size:10px;margin-bottom:72px}
 }
 </style>
-  <script type="module" crossorigin src="/assets/index-5OH5oPb6.js"></script>
+  <script type="module" crossorigin src="/assets/index-6DeyFfYv.js"></script>
 </head>
 <body>
 <div id="view"></div>
@@ -284,6 +380,7 @@ html,body{margin:0;height:100%;background:#08131a;overflow:hidden;color:var(--pa
       <div class="row">
         <button id="mode">御龙飞行</button>
         <button id="mapBtn">三园舆图</button>
+        <button id="codexBtn">资源图鉴</button>
       </div>
     </div>
     <div id="tabSetting" class="tab" style="display:none">
@@ -351,6 +448,16 @@ html,body{margin:0;height:100%;background:#08131a;overflow:hidden;color:var(--pa
 </div>
 
 <div id="toasts"></div>
+<div id="rewardCard">
+  <div class="rcTag">新 得</div>
+  <div class="rcTitle" id="rewardTitle">获得兵器</div>
+  <div class="rcName" id="rewardName">流云</div>
+  <div class="rcHint" id="rewardHint">是否即刻换用？</div>
+  <div class="rcBtns">
+    <button id="rewardWear">穿 戴</button>
+    <button id="rewardKeep" class="ghost">暂 存</button>
+  </div>
+</div>
 <div id="levelBanner"><b></b><i></i></div>
 <div id="hurtFlash"></div>
 
@@ -378,6 +485,28 @@ html,body{margin:0;height:100%;background:#08131a;overflow:hidden;color:var(--pa
   <div id="sheetWrap"><canvas id="parkMap" width="2688" height="1856"></canvas></div>
   <button id="atlasClose" aria-label="关闭">×</button>
   <div id="atlasTip">点击舆图可御风前往　·　ESC 关闭</div>
+</dialog>
+
+<dialog id="codex">
+  <div id="codexHead">资源图鉴<span>角色 · 服装 · 兵器 · 道具</span></div>
+  <div id="codexMenu">
+    <div class="mt">分类</div>
+    <div id="codexTabs"></div>
+    <div class="msep"></div>
+    <div class="mt">条目</div>
+    <div id="codexList"></div>
+    <div class="msep"></div>
+    <div class="mt">统计</div>
+    <div id="codexStats"></div>
+  </div>
+  <div id="codexStage">
+    <canvas id="codexCanvas"></canvas>
+    <div id="codexPoses" hidden></div>
+    <div id="codexInfo"><b id="codexName"></b><span id="codexDesc"></span></div>
+    <button id="codexSpin" type="button">自动旋转 · 开</button>
+  </div>
+  <button id="codexClose" aria-label="关闭">×</button>
+  <div id="codexTip">拖拽旋转　·　滚轮缩放　·　ESC 关闭</div>
 </dialog>
 
 </body>

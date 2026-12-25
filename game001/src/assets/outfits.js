@@ -21,48 +21,63 @@ import { cloth, silk, metal, COLORS } from './materials.js';
 export const OUTFITS = {
   white: {
     label: '素白',
-    desc: '白袍金边，最基础的侠客常服，布料最厚实。',
+    desc: '粗布短衣：及膝短褐，窄袖无镶边，粗麻质感，最朴素的入门常服。',
+    tier: 0,
+    shape: { hem: 0.70, flare: 0.82, train: false, sleeve: 0.74, waistUp: 0.02, ribbon: false, cape: false, pauldron: false, band: 0.010 },
+    fx: { glow: 0x000000, aura: 0, auraColor: 0xd8d2c2 },
     tone: {
       robe: COLORS.white, skirt: COLORS.whiteShade, inner: 0xeae5d8,
-      sash: 0x3d4a56, trim: COLORS.gold, pants: 0x2f3439, boots: COLORS.leather,
+      sash: 0x3d4a56, trim: 0x8a7c62, pants: 0x2f3439, boots: COLORS.leather,
     },
-    hemY: 0.30, pleat: 0.016, band: 0.028, shoulder: 'round',
+    hemY: 0.70, pleat: 0.010, band: 0.010, shoulder: 'round',
   },
   jade: {
     label: '青玉',
-    desc: '青玉色长袍，冷色调，适合夜间与湖景。',
+    desc: '青玉长衫：下摆及小腿，素面镶边加垂带，布料开始有光泽。',
+    tier: 1,
+    shape: { hem: 0.48, flare: 0.92, train: false, sleeve: 0.86, waistUp: 0, ribbon: true, cape: false, pauldron: false, band: 0.016 },
+    fx: { glow: 0x000000, aura: 0, auraColor: 0x9fe6cf },
     tone: {
       robe: COLORS.jade, skirt: COLORS.jadeShade, inner: 0xf2fbf6,
       sash: 0x4a7a68, trim: 0x2b4740, pants: 0x2b3833, boots: 0x223029,
     },
-    hemY: 0.28, pleat: 0.018, band: 0.03, shoulder: 'round',
+    hemY: 0.48, pleat: 0.018, band: 0.016, shoulder: 'round',
   },
   crimson: {
     label: '赤霞',
-    desc: '赤霞配色，暖色高对比，战斗时辨识度最高。',
+    desc: '赤霞长袍：下摆及踝并带后摆拖尾，宽袖配护肩，衣缘压暖色镶边。',
+    tier: 2,
+    shape: { hem: 0.30, flare: 1.02, train: true, sleeve: 1.00, waistUp: 0, ribbon: true, cape: false, pauldron: true, band: 0.024 },
+    fx: { aura: 24, auraColor: 0xff9a68 },
     tone: {
       robe: COLORS.crimson, skirt: COLORS.crimsonShade, inner: 0xfff5f2,
       sash: 0x8e3830, trim: 0x4a201d, pants: 0x3a2725, boots: 0x2a1c1a,
     },
-    hemY: 0.29, pleat: 0.017, band: 0.03, shoulder: 'blade',
+    hemY: 0.30, pleat: 0.017, band: 0.024, shoulder: 'blade',
   },
   ink: {
     label: '玄墨',
-    desc: '玄墨深色，最耐看的暗色系，金属护件对比强。',
+    desc: '玄墨大袍：及地拖尾加披风，宽袖护肩垂带齐全，寒色镶边与烟雾缭绕。',
+    tier: 3,
+    shape: { hem: 0.18, flare: 1.10, train: true, sleeve: 1.10, waistUp: 0, ribbon: true, cape: true, pauldron: true, band: 0.032 },
+    fx: { aura: 40, auraColor: 0x9fc8ff },
     tone: {
       robe: COLORS.ink, skirt: COLORS.inkShade, inner: 0x59626f,
       sash: 0x1d222a, trim: 0x8c7442, pants: 0x1f242b, boots: 0x14171c,
     },
-    hemY: 0.31, pleat: 0.014, band: 0.026, shoulder: 'blade',
+    hemY: 0.18, pleat: 0.014, band: 0.032, shoulder: 'blade',
   },
   gold: {
     label: '鎏金',
-    desc: '鎏金配色，庆典与高层场合用，金边最宽。',
+    desc: '鎏金礼服：及地大摆拖尾与双层披风，金边最宽，宝石与金色灵气环绕。',
+    tier: 4,
+    shape: { hem: 0.11, flare: 1.18, train: true, sleeve: 1.18, waistUp: 0, ribbon: true, cape: true, pauldron: true, band: 0.040 },
+    fx: { aura: 58, auraColor: 0xffd98f },
     tone: {
       robe: 0xf4ecd9, skirt: 0xd8c9a6, inner: 0xfffaf0,
       sash: 0xb08843, trim: 0x574220, pants: 0x35301f, boots: 0x2d2617,
     },
-    hemY: 0.30, pleat: 0.02, band: 0.036, shoulder: 'round',
+    hemY: 0.11, pleat: 0.02, band: 0.040, shoulder: 'round',
   },
 };
 
@@ -203,5 +218,5 @@ export function buildOutfit(id, m) {
 /** 服装条目的图鉴元数据 */
 export function outfitMeta(id) {
   const cfg = OUTFITS[id] || OUTFITS.white;
-  return { id, label: cfg.label, desc: cfg.desc };
+  return { id, label: cfg.label, desc: cfg.desc, tier: cfg.tier };
 }

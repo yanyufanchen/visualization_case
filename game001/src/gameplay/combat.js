@@ -1,5 +1,12 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
+import { createBlobShadow } from '../entities/swordsman.js';
+import { buildCharacter, MEASURE } from '../assets/characters.js';
+import { rigDim, disposeObject } from '../assets/index.js';
+import { createHumanoidRig, buildSkinnedRig, createPoseBones } from '../entities/rig.js';
+import { createPosePlayer } from '../assets/poses.js';
+import { buildWeapon } from '../assets/weapons.js';
 
 const rand = (a, b) => a + Math.random() * (b - a);
 
@@ -31,22 +38,6 @@ function canvasTex(w, h, draw, repeat = false) {
 function std(color, roughness = 0.85, metalness = 0.05, map = null) {
   return new THREE.MeshStandardMaterial({ color, roughness, metalness, map });
 }
-
-const enemyClothTex = canvasTex(128, 128, (ctx, w, h) => {
-  ctx.fillStyle = '#31353f';
-  ctx.fillRect(0, 0, w, h);
-  ctx.globalAlpha = 0.45;
-  ctx.strokeStyle = '#454c5a';
-  for (let i = 0; i < w; i += 4) {
-    ctx.beginPath();
-    ctx.moveTo(i, 0);
-    ctx.lineTo(i, h);
-    ctx.stroke();
-  }
-  ctx.globalAlpha = 0.3;
-  ctx.fillStyle = '#171a20';
-  for (let i = 0; i < 8; i++) ctx.fillRect(0, i * 16 + 4, w, 6);
-}, true);
 
 const chestWoodTex = canvasTex(128, 128, (ctx, w, h) => {
   const grad = ctx.createLinearGradient(0, 0, 0, h);
@@ -133,14 +124,17 @@ const ringTex = canvasTex(256, 256, (ctx, w, h) => {
   ctx.fill();
 });
 
+/* 三档敌兵只差数值与佩剑等级：外观统一使用图鉴里的「敌兵 · 甲」，
+ * 兵器按档位取图鉴的五柄剑（0 青锋 / 1 流云 / 2 霜刃），等级越高剑身越亮 */
 const TIER_LOOK = [
-  { robe: 0x30343f, trim: 0x7f2b22, metal: 0x9aa0aa, eye: 0xff6a4a, hp: 58, dmg: 7, speed: 2.5, name: '游魂刀客' },
-  { robe: 0x3a3048, trim: 0x8a4a22, metal: 0xb0a89a, eye: 0xffa14a, hp: 88, dmg: 10, speed: 2.9, name: '铁面刀卫' },
-  { robe: 0x22343c, trim: 0x5a2f6b, metal: 0xb6c0cc, eye: 0x9ad4ff, hp: 126, dmg: 14, speed: 3.2, name: '玄甲刀将' }
+  { weapon: 0, hp: 58, dmg: 7, speed: 2.5, name: '游魂刀客' },
+  { weapon: 1, hp: 88, dmg: 10, speed: 2.9, name: '铁面刀卫' },
+  { weapon: 2, hp: 126, dmg: 14, speed: 3.2, name: '玄甲刀将' }
 ];
 
 const OUTFIT_ORDER = ['jade', 'crimson', 'ink', 'gold'];
 const OUTFIT_NAME = { white: '素白', jade: '青玉', crimson: '赤霞', ink: '玄墨', gold: '鎏金' };
+const WEAPON_NAME = ['青锋', '流云', '霜刃', '赤霄', '龙渊'];
 
 function makeBar() {
   const canvas = document.createElement('canvas');
@@ -215,286 +209,149 @@ function paintBar(bar, ratio) {
   bar.texture.needsUpdate = true;
 }
 
-const enemyGeoCache = new Map();
-const enemyMatCache = new Map();
+/* 敌兵统一使用图鉴里的「敌兵 · 甲」角色：
+ *   原型只构建一次（建模 + 自动蒙皮 + 按材质合并网格），之后每个敌人都是
+ *   SkeletonUtils 克隆 —— 几何与材质全程共享，新增一个敌人只需复制骨骼并绑定，
+ *   不再重建几十个网格，营地进出时也不会再出现帧内构建导致的卡顿尖峰。
+ * 兵器按档位取图鉴的五柄剑，同样只建一次、之后克隆复用。 */
+const ENEMY_CHARACTER = 'soldier';
+/* 持剑手与玩家一致：骨架的 L 骨才是角色右手，握把旋转沿用 swordsman 的解 */
+const ENEMY_GRIP = { pos: [-0.045, 0, 0], rot: [1.316, 0.150, 0.565] };
+const ENEMY_POSE = { idle: 0, walk: 1, run: 2, strike: 3 };
 
-function markShared(value) {
-  if (!value) return;
-  if (value.isBufferGeometry) {
-    value.userData.shared = true;
-    return;
+let enemyProto = null;
+const enemyWeaponProtos = new Map();
+
+/** 把同一材质的网格合并成一个 SkinnedMesh：46 个网格 → 19 个，Draw Call 减半 */
+function mergeByMaterial(root, skeleton) {
+  const groups = new Map();
+  for (const mesh of root.userData.rig.meshes) {
+    const list = groups.get(mesh.material);
+    if (list) list.push(mesh);
+    else groups.set(mesh.material, [mesh]);
   }
-  for (const item of Object.values(value)) {
-    if (item && item.isBufferGeometry) item.userData.shared = true;
+  const merged = [];
+  for (const [material, list] of groups) {
+    if (list.length === 1) {
+      merged.push(list[0]);
+      continue;
+    }
+    /* 属性集合不一致（比如宝石用非索引几何、布面用索引几何）时
+     * mergeGeometries 会返回 null，这时原样保留，绝不丢部件 */
+    const geometry = mergeGeometries(list.map((mesh) => mesh.geometry), false);
+    if (!geometry) {
+      merged.push(...list);
+      continue;
+    }
+    root.remove(...list);
+    for (const mesh of list) mesh.geometry.dispose();
+    const sm = new THREE.SkinnedMesh(geometry, material);
+    sm.name = 'enemy-' + (list[0].name || 'merged');
+    sm.castShadow = true;
+    sm.receiveShadow = true;
+    sm.frustumCulled = false;
+    sm.bind(skeleton);
+    root.add(sm);
+    merged.push(sm);
   }
+  root.userData.rig.meshes = merged;
+  return merged;
 }
 
-function sharedGeo(key, build) {
-  let value = enemyGeoCache.get(key);
-  if (!value) {
-    value = build();
-    markShared(value);
-    enemyGeoCache.set(key, value);
-  }
-  return value;
+function buildEnemyProto() {
+  if (enemyProto) return enemyProto;
+  const source = buildCharacter(ENEMY_CHARACTER);
+  const m = source.userData.measure || MEASURE;
+  const rig = createHumanoidRig(rigDim(m));
+  const skinned = buildSkinnedRig(source, rig);
+  disposeObject(source);
+  mergeByMaterial(skinned, rig.skeleton);
+  /* userData.rig 里是骨骼与骨架的循环引用，SkeletonUtils 克隆会先 JSON 化
+   * userData，留着它必然报循环引用；克隆后骨骼按名字重新收集即可 */
+  delete skinned.userData.rig;
+  skinned.traverse((object) => { object.userData = {}; });
+  enemyProto = { object: skinned, boneNames: Object.keys(rig.bones), height: m.top };
+  return enemyProto;
 }
 
-function latheGeo(profile, segments = 16, thetaStart = 0, thetaLength = Math.PI * 2) {
-  const points = profile.map(([radius, y]) => new THREE.Vector2(radius, y));
-  return new THREE.LatheGeometry(points, segments, thetaStart, thetaLength);
-}
-
-function placed(geo, opts = {}) {
-  const matrix = new THREE.Matrix4();
-  matrix.compose(
-    new THREE.Vector3(opts.x || 0, opts.y || 0, opts.z || 0),
-    new THREE.Quaternion().setFromEuler(new THREE.Euler(opts.rx || 0, opts.ry || 0, opts.rz || 0)),
-    new THREE.Vector3(opts.sx || 1, opts.sy || 1, opts.sz || 1)
-  );
-  return geo.clone().applyMatrix4(matrix);
-}
-
-function combine(parts) {
-  return mergeGeometries(parts, false);
-}
-
-function bladeGeo() {
-  const rings = [
-    { y: 0, w: 0.03, t: 0.008, c: 0 },
-    { y: 0.4, w: 0.032, t: 0.007, c: 0.016 },
-    { y: 0.72, w: 0.027, t: 0.006, c: 0.052 },
-    { y: 0.9, w: 0.014, t: 0.004, c: 0.098 },
-    { y: 0.98, w: 0.002, t: 0.002, c: 0.132 }
-  ];
-  const positions = [];
-  const uvs = [];
-  const indices = [];
-  for (const ring of rings) {
-    positions.push(
-      ring.w + ring.c, ring.y, 0,
-      ring.c, ring.y, ring.t,
-      -ring.w + ring.c, ring.y, 0,
-      ring.c, ring.y, -ring.t
-    );
-    uvs.push(0, ring.y / 0.98, 0.5, ring.y / 0.98, 1, ring.y / 0.98, 0.5, ring.y / 0.98);
-  }
-  for (let r = 0; r < rings.length - 1; r++) {
-    for (let k = 0; k < 4; k++) {
-      const a = r * 4 + k;
-      const b = r * 4 + ((k + 1) % 4);
-      const c = (r + 1) * 4 + k;
-      const d = (r + 1) * 4 + ((k + 1) % 4);
-      indices.push(a, c, b, b, c, d);
-    }
-  }
-  const last = (rings.length - 1) * 4;
-  indices.push(last, last + 1, last + 2, last, last + 2, last + 3);
-  indices.push(2, 1, 0, 3, 1, 2);
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setIndex(indices);
-  geometry.computeVertexNormals();
-  return geometry;
-}
-
-function enemyMaterials(tier) {
-  let mats = enemyMatCache.get(tier);
-  if (mats) return mats;
-  const look = TIER_LOOK[tier];
-  mats = {
-    robe: std(look.robe, 0.9, 0.03, enemyClothTex),
-    trim: std(look.trim, 0.68, 0.12),
-    metal: std(look.metal, 0.32, 0.86),
-    skin: std(0xbfa894, 0.72, 0.02),
-    dark: std(0x1b1e24, 0.84, 0.06),
-    hair: std(0x2c2620, 0.6, 0.04),
-    eye: new THREE.MeshStandardMaterial({
-      color: look.eye, emissive: look.eye, emissiveIntensity: 2.2, roughness: 0.4
-    })
-  };
-  for (const material of Object.values(mats)) material.userData.shared = true;
-  enemyMatCache.set(tier, mats);
-  return mats;
-}
-
-function enemyStaticGeos(tier) {
-  return sharedGeo('static:' + tier, () => {
-    const robe = [];
-    const trim = [];
-    const metal = [];
-    const skin = [];
-    const hair = [];
-
-    robe.push(placed(latheGeo([[0.286, -0.44], [0.25, -0.32], [0.198, -0.14], [0.16, 0.02]], 18), { y: 0.94, sz: 0.86 }));
-    robe.push(placed(latheGeo([[0.262, -0.46], [0.24, -0.34], [0.2, -0.16], [0.17, 0]], 10, Math.PI * 0.62, Math.PI * 0.76), { y: 0.93, sz: 0.92 }));
-    robe.push(placed(latheGeo([[0.158, -0.06], [0.162, 0.06], [0.178, 0.18], [0.192, 0.28], [0.178, 0.36], [0.14, 0.42], [0.1, 0.45]], 18), { y: 1.0, sz: 0.74 }));
-
-    for (const side of [-1, 1]) {
-      robe.push(placed(new THREE.BoxGeometry(0.05, 0.42, 0.022), {
-        x: side * 0.042, y: 1.2, z: -0.126, rx: -0.06, ry: side * 0.28, rz: side * 0.3
-      }));
-      trim.push(placed(new THREE.BoxGeometry(0.014, 0.42, 0.028), {
-        x: side * 0.07, y: 1.196, z: -0.132, rx: -0.06, ry: side * 0.28, rz: side * 0.3
-      }));
-      if (tier === 0) {
-        robe.push(placed(new THREE.SphereGeometry(0.09, 12, 8), { x: side * 0.2, y: 1.335, sx: 1.2, sy: 0.66, sz: 1.02 }));
-      } else {
-        metal.push(placed(new THREE.SphereGeometry(0.098, 12, 8), { x: side * 0.212, y: 1.35, sx: 1.22, sy: 0.72, sz: 1.04 }));
-        metal.push(placed(new THREE.SphereGeometry(0.082, 10, 8), { x: side * 0.232, y: 1.3, sx: 1.1, sy: 0.56, sz: 0.96 }));
-      }
-      if (tier === 2) {
-        trim.push(placed(new THREE.TorusGeometry(0.104, 0.01, 5, 14), { x: side * 0.212, y: 1.31, rx: Math.PI / 2, sy: 0.9 }));
-      }
-    }
-
-    trim.push(placed(new THREE.TorusGeometry(0.286, 0.016, 6, 20), { y: 0.5, rx: Math.PI / 2, sy: 0.86 }));
-    trim.push(placed(new THREE.TorusGeometry(0.176, 0.03, 8, 20), { y: 0.99, rx: Math.PI / 2, sx: 1.02, sy: 0.8 }));
-    trim.push(placed(new THREE.BoxGeometry(0.07, 0.07, 0.032), { y: 0.985, z: -0.15 }));
-    trim.push(placed(new THREE.BoxGeometry(0.04, 0.2, 0.014), { x: -0.032, y: 0.86, z: -0.155, rz: 0.1 }));
-    trim.push(placed(new THREE.BoxGeometry(0.04, 0.2, 0.014), { x: 0.032, y: 0.86, z: -0.155, rz: -0.1 }));
-    trim.push(placed(new THREE.BoxGeometry(0.34, 0.062, 0.02), { y: 1.14, z: -0.128 }));
-
-    skin.push(placed(new THREE.CylinderGeometry(0.045, 0.058, 0.1, 10), { y: 1.47 }));
-    skin.push(placed(new THREE.SphereGeometry(0.125, 18, 14), { y: 1.585, sx: 0.96, sy: 1.04, sz: 0.97 }));
-    skin.push(placed(new THREE.SphereGeometry(0.075, 14, 10), { y: 1.52, z: -0.018, sx: 0.92, sy: 0.72, sz: 0.9 }));
-    skin.push(placed(new THREE.SphereGeometry(0.02, 8, 6), { y: 1.552, z: -0.122, sx: 0.9, sy: 1.12, sz: 0.9 }));
-    for (const side of [-1, 1]) {
-      skin.push(placed(new THREE.SphereGeometry(0.024, 8, 6), { x: side * 0.117, y: 1.585, z: 0.012, sx: 0.42, sy: 1, sz: 0.7 }));
-    }
-
-    hair.push(placed(new THREE.SphereGeometry(0.132, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.56), { y: 1.598 }));
-    hair.push(placed(new THREE.SphereGeometry(0.128, 18, 14), { y: 1.585, z: 0.042, sx: 0.96, sy: 0.98, sz: 0.9 }));
-    hair.push(placed(new THREE.SphereGeometry(0.055, 12, 10), { y: 1.722, z: 0.032, sy: 1.1 }));
-    for (const side of [-1, 1]) {
-      hair.push(placed(new THREE.CylinderGeometry(0.012, 0.03, 0.2, 7, 1, true), { x: side * 0.112, y: 1.5, z: 0.02, rz: side * 0.12 }));
-    }
-
-    if (tier === 0) {
-      robe.push(placed(new THREE.BoxGeometry(0.2, 0.078, 0.02), { y: 1.522, z: -0.108 }));
-      trim.push(placed(new THREE.TorusGeometry(0.132, 0.014, 6, 18), { y: 1.646, rx: Math.PI / 2, sy: 0.97 }));
-    } else {
-      metal.push(placed(new THREE.BoxGeometry(0.186, 0.1, 0.046), { y: 1.545, z: -0.1 }));
-      metal.push(placed(new THREE.SphereGeometry(0.142, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.58), { y: 1.6 }));
-      trim.push(placed(new THREE.TorusGeometry(0.139, 0.012, 6, 18), { y: 1.628, rx: Math.PI / 2, sy: 0.97 }));
-      if (tier === 2) {
-        trim.push(placed(new THREE.ConeGeometry(0.042, 0.28, 6), { y: 1.83, z: 0.03, rx: 0.3 }));
-        metal.push(placed(new THREE.ConeGeometry(0.03, 0.06, 8), { y: 1.735, z: 0.03 }));
-      }
-    }
-
-    const toMeshGeo = (list) => (list.length ? combine(list) : null);
-    return {
-      robe: toMeshGeo(robe),
-      trim: toMeshGeo(trim),
-      metal: toMeshGeo(metal),
-      skin: toMeshGeo(skin),
-      hair: toMeshGeo(hair),
-      eyes: sharedGeo('eyes', () => combine([
-        placed(new THREE.SphereGeometry(0.014, 8, 6), { x: -0.045, y: 1.6, z: -0.108, sz: 0.7 }),
-        placed(new THREE.SphereGeometry(0.014, 8, 6), { x: 0.045, y: 1.6, z: -0.108, sz: 0.7 })
-      ]))
-    };
+function enemyWeaponProto(level) {
+  const cached = enemyWeaponProtos.get(level);
+  if (cached) return cached;
+  const weapon = buildWeapon(level, { fx: false });
+  weapon.traverse((object) => {
+    if (object.isMesh) object.castShadow = true;
   });
+  enemyWeaponProtos.set(level, weapon);
+  return weapon;
 }
 
-function enemyLimbGeos() {
-  return sharedGeo('limbs', () => ({
-    thigh: placed(new THREE.CapsuleGeometry(0.078, 0.24, 4, 10), { y: -0.16 }),
-    boot: combine([
-      placed(new THREE.CylinderGeometry(0.062, 0.08, 0.34, 10), { y: -0.5 }),
-      placed(new THREE.TorusGeometry(0.078, 0.012, 5, 12), { y: -0.34, rx: Math.PI / 2 }),
-      placed(new THREE.CapsuleGeometry(0.045, 0.12, 4, 8), { y: -0.82, z: -0.03, rx: Math.PI / 2, sx: 1.02, sy: 0.94, sz: 0.86 }),
-      placed(new THREE.BoxGeometry(0.09, 0.022, 0.2), { y: -0.875, z: -0.03 })
-    ]),
-    sleeve: placed(new THREE.CylinderGeometry(0.058, 0.135, 0.32, 12, 1, true), { y: -0.15 }),
-    bracer: combine([
-      placed(new THREE.CylinderGeometry(0.05, 0.064, 0.2, 10), { y: -0.08 }),
-      placed(new THREE.TorusGeometry(0.062, 0.01, 5, 12), { y: -0.14, rx: Math.PI / 2 })
-    ]),
-    hand: placed(new THREE.SphereGeometry(0.045, 10, 8), { y: -0.2, sy: 1.12, sz: 0.86 })
-  }));
+/** 克隆一套敌兵外观：骨架独立（可单独做动作），几何与材质与原形共享 */
+function cloneEnemyRig() {
+  const proto = buildEnemyProto();
+  const body = cloneSkinned(proto.object);
+  const wanted = new Set(proto.boneNames);
+  const boneMap = {};
+  body.traverse((object) => {
+    if (object.isBone && wanted.has(object.name)) boneMap[object.name] = object;
+  });
+  /* 必须在挂进场景之前建立姿态适配器：适配器按「父骨世界朝向」换算局部四元数，
+   * 此时整棵树还没有任何世界旋转，换算出的基准才是干净的 T-pose */
+  const poseBones = createPoseBones(boneMap);
+  const player = createPosePlayer(poseBones);
+  return { body, bones: boneMap, player };
 }
 
-function enemyWeaponGeos() {
-  return sharedGeo('weapon', () => ({
-    grip: placed(new THREE.CylinderGeometry(0.016, 0.018, 0.16, 8), { y: 0.03 }),
-    blade: combine([
-      placed(new THREE.BoxGeometry(0.09, 0.016, 0.042), { y: 0.13 }),
-      placed(bladeGeo(), { y: 0.15 })
-    ]),
-    tassel: placed(new THREE.ConeGeometry(0.022, 0.12, 6), { y: -0.11, rx: Math.PI })
-  }));
+/* 敌兵外观池：营地离开视野后不销毁、只回收，再次进入视野时直接取用，
+ * 省掉重新克隆骨架与上传贴图的开销，这是原版营地进出卡顿的主因 */
+const enemyRigPool = [];
+const ENEMY_POOL_MAX = 72;
+
+function takeEnemyRig() {
+  return enemyRigPool.pop() || cloneEnemyRig();
+}
+
+function recycleEnemyRig(visual) {
+  /* 佩剑是原型的克隆，档位可能不同，回收时摘下、复用时按新档位重新挂 */
+  if (visual.weapon) {
+    visual.weapon.removeFromParent();
+    visual.weapon = null;
+  }
+  /* 骨架网格的几何体与原形共享，不能 dispose，超出池容量时直接丢弃引用交给 GC */
+  if (enemyRigPool.length < ENEMY_POOL_MAX) enemyRigPool.push(visual);
 }
 
 function buildEnemy(tier, level) {
   const look = TIER_LOOK[tier];
-  const mats = enemyMaterials(tier);
-  const statics = enemyStaticGeos(tier);
-  const limbs = enemyLimbGeos();
-  const weapon = enemyWeaponGeos();
   const group = new THREE.Group();
+  const pivot = new THREE.Group();
   const model = new THREE.Group();
-  group.add(model);
+  model.rotation.y = Math.PI;
+  pivot.add(model);
+  group.add(pivot);
 
-  const legs = [];
-  for (const side of [-1, 1]) {
-    const hip = new THREE.Group();
-    hip.position.set(side * 0.108, 0.9, 0);
-    model.add(hip);
-    hip.add(new THREE.Mesh(limbs.thigh, mats.robe));
-    hip.add(new THREE.Mesh(limbs.boot, mats.dark));
-    legs.push(hip);
-  }
-
-  if (statics.robe) model.add(new THREE.Mesh(statics.robe, mats.robe));
-  if (statics.trim) model.add(new THREE.Mesh(statics.trim, mats.trim));
-  if (statics.metal) model.add(new THREE.Mesh(statics.metal, mats.metal));
-  if (statics.skin) model.add(new THREE.Mesh(statics.skin, mats.skin));
-  if (statics.hair) model.add(new THREE.Mesh(statics.hair, mats.hair));
-  if (statics.eyes) model.add(new THREE.Mesh(statics.eyes, mats.eye));
-
-  const arms = [];
-  for (const side of [-1, 1]) {
-    const shoulder = new THREE.Group();
-    shoulder.position.set(side * 0.232, 1.3, 0);
-    model.add(shoulder);
-    shoulder.add(new THREE.Mesh(limbs.sleeve, mats.robe));
-    const elbow = new THREE.Group();
-    elbow.position.y = -0.28;
-    shoulder.add(elbow);
-    elbow.add(new THREE.Mesh(limbs.bracer, mats.dark));
-    elbow.add(new THREE.Mesh(limbs.hand, mats.skin));
-    arms.push({ shoulder, elbow, side });
-  }
-
-  const bladeRig = new THREE.Group();
-  bladeRig.position.set(0, -0.2, -0.02);
-  bladeRig.rotation.set(-Math.PI / 2 + 0.2, 0, 0);
-  arms[1].elbow.add(bladeRig);
-  bladeRig.add(new THREE.Mesh(weapon.grip, mats.dark));
-  bladeRig.add(new THREE.Mesh(weapon.blade, mats.metal));
-  bladeRig.add(new THREE.Mesh(weapon.tassel, mats.trim));
+  const visual = takeEnemyRig();
+  model.add(visual.body);
+  const weapon = enemyWeaponProto(look.weapon).clone(true);
+  weapon.position.set(...ENEMY_GRIP.pos);
+  weapon.rotation.set(...ENEMY_GRIP.rot);
+  visual.bones.handL.add(weapon);
+  visual.weapon = weapon;
 
   const bar = makeBar();
-  bar.sprite.position.y = 2.06;
+  bar.sprite.position.y = 2.14;
   group.add(bar.sprite);
-
-  group.traverse((object) => {
-    if (object.isMesh) object.castShadow = true;
-  });
 
   const maxHp = Math.round(look.hp * (1 + (level - 1) * 0.32));
   paintBar(bar, 1);
   return {
-    group, model, bar, legs, arms, look, tier,
+    group, pivot, model, bar, visual, look, tier,
     maxHp, hp: maxHp,
     state: 'idle', phase: Math.random() * 6.28,
     wind: 0, strike: 0, hitDone: false, cd: rand(0.4, 1.4),
+    slashDir: 1,
     yaw: 0, dead: false, deathT: 0, moving: false, stun: 0
   };
 }
-
 export function createCombat({ scene, walker, camera, terrain, notify }) {
   const root = new THREE.Group();
   root.name = 'combat';
@@ -514,11 +371,15 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
   const forward = new THREE.Vector3();
 
   const CAMP_COUNT = 20;
-  const MAX_CAMPS = 3;
-  const CAMP_ENTER = 100;
-  const CAMP_LEAVE = 160;
-  const BAR_RANGE = 34;
-  const LIVE_RANGE = 100;
+  /* 营地加载半径与常驻数量都放宽：原来是 100 进 / 160 出、最多 3 个营地，
+   * 漫游时一旦走出这个圈，身后的营地连同敌兵会被整体回收，看起来就是「敌人不见了」。
+   * 现在 210 进 / 340 出、常驻 5 个营地，敌兵活动半径同步放大到 220，
+   * 走回头路时营地还在、敌兵也还在原地。 */
+  const MAX_CAMPS = 5;
+  const CAMP_ENTER = 210;
+  const CAMP_LEAVE = 340;
+  const BAR_RANGE = 40;
+  const LIVE_RANGE = 220;
 
   const player = {
     hp: 120, maxHp: 120, weapon: 0, outfit: 'white',
@@ -542,7 +403,13 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
     outfitLabel: document.getElementById('outfitLabel'),
     btnSlash: document.getElementById('btnSlash'),
     btnSpin: document.getElementById('btnSpin'),
-    btnQi: document.getElementById('btnQi')
+    btnQi: document.getElementById('btnQi'),
+    rewardCard: document.getElementById('rewardCard'),
+    rewardTitle: document.getElementById('rewardTitle'),
+    rewardName: document.getElementById('rewardName'),
+    rewardHint: document.getElementById('rewardHint'),
+    rewardWear: document.getElementById('rewardWear'),
+    rewardKeep: document.getElementById('rewardKeep')
   };
   const cooldowns = { slash: 0, spin: 0, qi: 0 };
   const playerBar = makeBar();
@@ -596,6 +463,62 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
     banner.timer = setTimeout(() => el.banner.classList.remove('show'), 1900);
   }
 
+  /* 右下角「新得」确认卡：拿到新兵器 / 新装扮时先问一句，确认后才真正换上。
+   * 不确认则收进行囊（数值与外观都不变），避免玩家被强行换掉顺手的装备 */
+  let pendingReward = null;
+  /* 行囊：选「暂存」的装备不会丢，同类各留一件；
+   * 之后点 HUD 上的「兵 / 衣」名字就能重新翻出来穿戴 */
+  const pouch = [];
+
+  function stashReward(reward) {
+    const index = pouch.findIndex((item) => item.kind === reward.kind);
+    if (index >= 0) pouch.splice(index, 1);
+    pouch.unshift(reward);
+  }
+
+  function reopenReward(kind) {
+    const reward = pouch.find((item) => item.kind === kind);
+    if (reward) showRewardCard(reward);
+  }
+
+  function showRewardCard(reward) {
+    if (!el.rewardCard) return;
+    /* 前一张卡还没处理完就又掉了一件：先把上一件按「暂存」处理掉，不吞奖励 */
+    if (pendingReward) settleReward(false);
+    pendingReward = reward;
+    el.rewardTitle.textContent = reward.title;
+    el.rewardName.textContent = reward.name;
+    el.rewardHint.textContent = reward.hint;
+    el.rewardWear.textContent = reward.wearLabel;
+    el.rewardCard.classList.add('show');
+  }
+
+  function hideRewardCard() {
+    if (el.rewardCard) el.rewardCard.classList.remove('show');
+    pendingReward = null;
+  }
+
+  function settleReward(wear) {
+    const reward = pendingReward;
+    if (!reward) return;
+    hideRewardCard();
+    const index = pouch.indexOf(reward);
+    if (index >= 0) pouch.splice(index, 1);
+    if (wear) {
+      reward.apply();
+      toast('已换上 · ' + reward.name, reward.tone || 'gold');
+    } else {
+      stashReward(reward);
+      toast('已收下 · 留在行囊', 'jade');
+    }
+    syncHud();
+  }
+
+  if (el.rewardWear) el.rewardWear.addEventListener('click', () => settleReward(true));
+  if (el.rewardKeep) el.rewardKeep.addEventListener('click', () => settleReward(false));
+  if (el.weaponLabel) el.weaponLabel.addEventListener('click', () => reopenReward('weapon'));
+  if (el.outfitLabel) el.outfitLabel.addEventListener('click', () => reopenReward('outfit'));
+
   function groundY(x, z) {
     if (!terrain) return 0;
     const h = terrain.groundAt(x, z);
@@ -620,12 +543,11 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
   }
 
   function disposeEnemy(enemy) {
-    enemy.group.traverse((object) => {
-      if (object.isMesh) {
-        if (object.geometry && !object.geometry.userData.shared) object.geometry.dispose();
-        if (object.material && !object.material.userData.shared) object.material.dispose();
-      }
-    });
+    /* 角色几何与材质由原型共享，这里只能把外观摘下来放回池子，
+     * 逐敌独有的只有血条贴图与它的精灵材质 */
+    enemy.pivot.remove(enemy.model);
+    if (enemy.shadow) enemy.shadow.removeFromParent();
+    recycleEnemyRig(enemy.visual);
     enemy.bar.texture.dispose();
     enemy.bar.sprite.material.dispose();
   }
@@ -645,23 +567,56 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
       radius: 14,
       aggro: false
     };
+    /* 接触阴影挂在战斗根节点上，而不是敌兵 group：
+     * 敌兵死亡时会整体侧翻并缩水，挂在 group 下阴影会跟着歪掉 */
+    enemy.shadow = createBlobShadow(1.35, 0.42);
+    root.add(enemy.shadow);
     root.add(enemy.group);
     enemies.push(enemy);
     return enemy;
   }
 
+  /* 营地入视野时不再一口气放出 20 个敌兵：那样单帧要克隆 20 套骨架、
+   * 挂 20 把剑、建 20 张血条贴图，必然掉一帧。
+   * 现在只登记「还差几个」，由 drainCamps 每帧补 3 个，
+   * 半秒内自然铺满，玩家几乎察觉不到，帧时间也保持平稳 */
+  const CAMP_SPAWN_PER_FRAME = 3;
+
+  function drainCamp(camp, budget) {
+    const take = Math.min(budget, camp.pending);
+    for (let i = 0; i < take; i++) {
+      camp.pending -= 1;
+      const enemy = spawnRoamer(camp, camp.rng);
+      if (enemy) camp.enemies.push(enemy);
+    }
+    return take;
+  }
+
+  function drainCamps() {
+    /* 御龙飞行时战斗暂停，此时补兵只会在飞行中制造无谓的帧开销，
+     * 等落地恢复战斗再继续补 */
+    if (!active) return;
+    let budget = CAMP_SPAWN_PER_FRAME;
+    for (const camp of camps) {
+      if (!budget) break;
+      if (!camp.loaded || !camp.pending) continue;
+      budget -= drainCamp(camp, budget);
+    }
+  }
+
   function loadCamp(camp) {
     if (camp.loaded) return;
     camp.loaded = true;
-    const rng = mulberry32(camp.seed);
-    for (let i = 0; i < CAMP_COUNT; i++) {
-      const enemy = spawnRoamer(camp, rng);
-      if (enemy) camp.enemies.push(enemy);
-    }
+    camp.rng = mulberry32(camp.seed);
+    camp.pending = CAMP_COUNT;
+    /* 这里不再当帧放出第一个敌兵：降落时会一次装载好几个营地，每个营地当帧
+     * 克隆一具骨架、挂一把剑、再建一张血条贴图，就是「落地卡一下」的来源。
+     * 统一交给 drainCamps 按帧分摊，半秒内自然铺满，肉眼几乎看不出空营地 */
   }
 
   function unloadCamp(camp) {
     camp.loaded = false;
+    camp.pending = 0;
     for (let i = enemies.length - 1; i >= 0; i--) {
       const enemy = enemies[i];
       if (enemy.camp !== camp) continue;
@@ -721,7 +676,8 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
         tier: i % 3,
         seed: ((Number(spots[i].site) || i + 1) * 7919 + 12345) >>> 0,
         enemies: [],
-        loaded: false
+        loaded: false,
+        pending: 0
       });
     }
     level.phase = 'fight';
@@ -978,14 +934,36 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
     player.gems += 1 + Math.floor(Math.random() * 3);
     const roll = Math.random();
     if (roll < 0.34) {
-      const next = OUTFIT_ORDER.find((id) => id !== player.outfit) || 'white';
-      player.outfit = next;
-      walker.applyOutfit(next);
-      toast('获得装扮 · ' + OUTFIT_NAME[next], 'gold');
-    } else if (roll < 0.68) {
-      player.weapon = Math.min(4, player.weapon + 1);
-      walker.applyWeapon(player.weapon);
-      toast('获得兵器 · ' + ['青锋', '流云', '霜刃', '赤霄', '龙渊'][player.weapon], 'jade');
+      /* 装扮按顺序轮转：素白 → 青玉 → 赤霞 → 玄墨 → 鎏金 → 青玉… */
+      const index = OUTFIT_ORDER.indexOf(player.outfit);
+      const next = OUTFIT_ORDER[(index + 1) % OUTFIT_ORDER.length];
+      showRewardCard({
+        kind: 'outfit',
+        title: '获得新装扮',
+        name: OUTFIT_NAME[next],
+        hint: '是否即刻换上新衣？',
+        wearLabel: '换 上',
+        tone: 'gold',
+        apply: () => {
+          player.outfit = next;
+          walker.applyOutfit(next);
+        }
+      });
+    } else if (roll < 0.68 && player.weapon < WEAPON_NAME.length - 1) {
+      const next = player.weapon + 1;
+      showRewardCard({
+        kind: 'weapon',
+        title: '获得新兵器',
+        name: WEAPON_NAME[next],
+        hint: '是否即刻换用这柄剑？',
+        wearLabel: '换 用',
+        tone: 'jade',
+        apply: () => {
+          /* 行囊里的旧奖励可能比当前兵器还低一档，取大值避免被穿回去 */
+          player.weapon = Math.max(player.weapon, next);
+          walker.applyWeapon(player.weapon);
+        }
+      });
     } else {
       player.maxHp += 18;
       player.hp = Math.min(player.maxHp, player.hp + 40);
@@ -1020,27 +998,26 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
     }
   }
 
-  function poseEnemy(enemy, dt, moved, swingScale) {
+  /* 敌兵动作全部交给姿态播放器：走路 / 待机 / 斜劈三套姿态与玩家、图鉴同源，
+   * 只是这里不做插值覆盖，营地里的杂兵按巡逻速度选走路或待机 */
+  function poseEnemy(enemy, dt, moved) {
     enemy.moving = moved;
     enemy.phase += dt * (moved ? 6.2 : 1.4);
     const bob = moved ? Math.abs(Math.sin(enemy.phase)) * 0.045 : Math.sin(enemy.phase) * 0.012;
-    enemy.model.position.y = bob;
-    enemy.model.rotation.x = 0;
-    const stride = Math.sin(enemy.phase);
-    const swing = moved ? 1 : swingScale;
-    enemy.legs[0].rotation.x = stride * 0.5 * swing;
-    enemy.legs[1].rotation.x = -stride * 0.5 * swing;
-    const rightArm = enemy.arms[1];
-    const leftArm = enemy.arms[0];
-    rightArm.shoulder.rotation.x = stride * 0.35 * swing;
-    rightArm.shoulder.rotation.z = 0.12;
-    rightArm.elbow.rotation.x = -0.25 - Math.abs(stride) * 0.2 * swing;
-    leftArm.shoulder.rotation.x = -stride * 0.35 * swing;
-    leftArm.shoulder.rotation.z = -0.12;
-    leftArm.elbow.rotation.x = -0.25;
+    enemy.pivot.position.y = bob;
+    enemy.visual.player.setPose(moved ? ENEMY_POSE.walk : ENEMY_POSE.idle);
+    enemy.visual.player.update(dt);
     enemy.group.rotation.y = enemy.yaw;
     const gy = groundY(enemy.group.position.x, enemy.group.position.z);
     if (gy !== null) enemy.group.position.y += (gy - enemy.group.position.y) * Math.min(1, dt * 7);
+    /* 阴影跟着脚底走：位置取敌兵 group 的 XZ 与贴地高度，每帧同步一次 */
+    if (enemy.shadow && !enemy.dead) {
+      enemy.shadow.position.set(
+        enemy.group.position.x,
+        enemy.group.position.y + 0.05,
+        enemy.group.position.z
+      );
+    }
   }
 
   function updateRoamer(enemy, dt) {
@@ -1086,7 +1063,7 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
       roam.timer = rand(2.8, 6.4);
     }
 
-    poseEnemy(enemy, dt, moved, 0.18);
+    poseEnemy(enemy, dt, moved);
   }
 
   function updateEnemy(enemy, dt, t, live) {
@@ -1095,9 +1072,11 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
       const p = Math.min(1, enemy.deathT / 0.6);
       enemy.group.rotation.z = p * 1.5;
       enemy.group.position.y -= dt * 0.5;
+      if (enemy.shadow) enemy.shadow.visible = false;
       enemy.group.scale.setScalar(1 - p * 0.85);
       if (p >= 1) {
         root.remove(enemy.group);
+        if (enemy.shadow) enemy.shadow.removeFromParent();
         const index = enemies.indexOf(enemy);
         if (index >= 0) enemies.splice(index, 1);
         const camp = enemy.camp;
@@ -1190,58 +1169,44 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
     if (dist < 3.1 && enemy.cd <= 0 && enemy.state === 'idle') {
       enemy.state = 'windup';
       enemy.wind = 0;
+      enemy.slashDir = -enemy.slashDir;
     }
 
     enemy.phase += dt * (enemy.moving ? 7 : 1.6);
     const bob = enemy.moving ? Math.abs(Math.sin(enemy.phase)) * 0.045 : Math.sin(enemy.phase) * 0.012;
-    enemy.model.position.y = bob;
-    const stride = Math.sin(enemy.phase);
+    enemy.pivot.position.y = bob;
 
-    enemy.legs[0].rotation.x = stride * 0.5 * (enemy.moving ? 1 : 0);
-    enemy.legs[1].rotation.x = -stride * 0.5 * (enemy.moving ? 1 : 0);
-
-    const rightArm = enemy.arms[1];
-    const leftArm = enemy.arms[0];
-
+    /* 挥斩姿态是 0.62 秒一轮：起势 0.01–0.14s、劈出 0.14–0.31s、收势 0.31–0.55s。
+     * 前摇与命中判定直接对齐这段时钟，不必再手写关节角度 */
     if (enemy.state === 'windup') {
       enemy.wind += dt;
-      const k = Math.min(1, enemy.wind / 0.5);
-      rightArm.shoulder.rotation.x = -0.3 - k * 1.5;
-      rightArm.shoulder.rotation.z = 0.3;
-      rightArm.elbow.rotation.x = -0.3 - k * 0.5;
-      enemy.model.rotation.x = -k * 0.1;
-      if (enemy.wind >= 0.5) {
+      if (enemy.wind >= 0.14) {
         enemy.state = 'strike';
         enemy.strike = 0;
         enemy.hitDone = false;
       }
     } else if (enemy.state === 'strike') {
       enemy.strike += dt;
-      const k = Math.min(1, enemy.strike / 0.16);
-      rightArm.shoulder.rotation.x = -1.8 + k * 2.4;
-      rightArm.shoulder.rotation.z = 0.3 - k * 0.4;
-      rightArm.elbow.rotation.x = -0.8 + k * 0.6;
-      enemy.model.rotation.x = -0.1 + k * 0.3;
-      if (!enemy.hitDone && enemy.strike >= 0.13) {
+      if (!enemy.hitDone && enemy.strike >= 0.17) {
         enemy.hitDone = true;
         if (dist < 3.6 && !player.defeated) {
           damagePlayer(Math.round(look.dmg * (1 + (level.index - 1) * 0.18)));
           spawnSpark(tmpVec.set(p.x, p.y + 1.2, p.z), 0xff7a5a);
         }
       }
-      if (enemy.strike >= 0.5) {
+      if (enemy.strike >= 0.41) {
         enemy.state = 'idle';
         enemy.cd = rand(1.2, 2);
-        enemy.model.rotation.x = 0;
       }
-    } else {
-      rightArm.shoulder.rotation.x = stride * 0.35;
-      rightArm.shoulder.rotation.z = 0.12;
-      rightArm.elbow.rotation.x = -0.25 - Math.abs(stride) * 0.2;
-      leftArm.shoulder.rotation.x = -stride * 0.35;
-      leftArm.shoulder.rotation.z = -0.12;
-      leftArm.elbow.rotation.x = -0.25;
     }
+
+    const posePlayer = enemy.visual.player;
+    if (enemy.state === 'windup' || enemy.state === 'strike') {
+      posePlayer.setPose(ENEMY_POSE.strike, enemy.slashDir);
+    } else {
+      posePlayer.setPose(enemy.moving ? ENEMY_POSE.walk : ENEMY_POSE.idle);
+    }
+    posePlayer.update(dt);
   }
 
   function separateEnemies() {
@@ -1313,11 +1278,17 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
   function setEnabled(on) {
     root.visible = on;
     if (!on) {
-      for (const enemy of enemies) enemy.group.visible = false;
+      for (const enemy of enemies) {
+        enemy.group.visible = false;
+        if (enemy.shadow) enemy.shadow.visible = false;
+      }
       for (const chest of chests) chest.group.visible = false;
       if (el.stanceChip) el.stanceChip.classList.remove('on');
     } else {
-      for (const enemy of enemies) enemy.group.visible = true;
+      for (const enemy of enemies) {
+        enemy.group.visible = true;
+        if (enemy.shadow) enemy.shadow.visible = true;
+      }
       for (const chest of chests) chest.group.visible = true;
       refreshCamps(camera.position, false);
       syncHud();
@@ -1326,6 +1297,9 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
 
   function setActive(on) {
     active = on;
+    /* 战斗暂停时把确认卡收起：未决的奖励转入行囊，不丢；
+     * 落地回到漫游后再点 HUD 上的兵器名就能重新翻出来穿戴 */
+    if (!on && pendingReward) settleReward(false);
     if (!on && el.atkState) {
       el.atkState.textContent = '待机';
       el.atkState.classList.remove('busy');
@@ -1371,6 +1345,8 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
       campClock = 0.3;
       refreshCamps(camera.position, false);
     }
+    /* 营地敌兵分帧补齐：每帧最多 3 个，避免整营地一次性构建造成的掉帧 */
+    drainCamps();
 
     const cam = camera.position;
     const barSq = BAR_RANGE * BAR_RANGE;
@@ -1382,6 +1358,7 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
       const sq = dx * dx + dz * dz;
       const inLive = sq < liveSq;
       if (enemy.group.visible !== inLive) enemy.group.visible = inLive;
+      if (enemy.shadow) enemy.shadow.visible = inLive && !enemy.dead;
       if (enemy.bar.sprite.visible !== (inLive && sq < barSq && !enemy.dead)) {
         enemy.bar.sprite.visible = inLive && sq < barSq && !enemy.dead;
       }
@@ -1428,6 +1405,13 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
   if (el.btnSpin) el.btnSpin.addEventListener('click', () => attack('spin'));
   if (el.btnQi) el.btnQi.addEventListener('click', () => skill());
 
+  /* 敌兵预热：原型与三档佩剑在加载阶段就建好并编译管线。
+   * 营地第一次进入视野时只剩「克隆骨架」这一步，不会再出现编译卡顿 */
+  async function prefetch(warm) {
+    await warm(buildEnemyProto().object);
+    for (const look of TIER_LOOK) await warm(enemyWeaponProto(look.weapon));
+  }
+
   setStance('peace');
   syncHud();
 
@@ -1436,6 +1420,7 @@ export function createCombat({ scene, walker, camera, terrain, notify }) {
     update,
     attack,
     skill,
+    prefetch,
     setEnabled,
     setActive,
     setStance,

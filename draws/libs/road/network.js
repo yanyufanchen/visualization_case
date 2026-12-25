@@ -178,7 +178,8 @@ export const segmentsPlugin = definePlugin('road.segments', {
 export const intersectionsPlugin = definePlugin('road.intersections', {
 
 	// 枚举所有「两条道路在彼此路段范围内相交」的配对。
-	// 跳过同一折线的相邻子段（共享端点不是路口）与近共线的道路（等价于同一条直线）。
+	// 跳过同一折线的相邻子段（共享端点不是路口）与「近共线的端点相接」
+	// （那种情况等价于同一条折线的拐点，交给 computeChainJoints 处理）。
 	// 回调参数：A、B、交点 P（Vector3）、A 上的参数 ta、B 上的参数 tb（均已夹到路段内）。
 	forEachRoadPair(cb) {
 		const eps = JUNCTION_TOUCH_EPS;
@@ -186,13 +187,20 @@ export const intersectionsPlugin = definePlugin('road.intersections', {
 			for (let j = i + 1; j < this.segments.length; j++) {
 				const A = this.segments[i];
 				const B = this.segments[j];
-				if (this.isChainContinuation(A, B) || this.isNearCollinear(A, B)) continue;
+				if (this.isChainContinuation(A, B)) continue;
 				const p = this.lineIntersect(A.start, A.dir, B.start, B.dir);
 				if (!p) continue;
 				const ta = this.paramOn(A, p);
 				const tb = this.paramOn(B, p);
 				if (ta < -eps || ta > A.length + eps) continue;
 				if (tb < -eps || tb > B.length + eps) continue;
+				// 近共线的两条道路若都是从中间穿过对方（交点落在双方路段内部），
+				// 即使夹角小于 CHAIN_JOINT_MIN_SIN 也必须是真路口：跳过不处理的话
+				// 两条道路互不裁剪，人行道条带会直接铺到对方沥青上（俯视是几条斜带
+				// 横穿路面）。只有端点相接的近共线配对才退回「折线拐点」处理。
+				const throughA = ta > eps && ta < A.length - eps;
+				const throughB = tb > eps && tb < B.length - eps;
+				if (this.isNearCollinear(A, B) && !(throughA && throughB)) continue;
 				cb(A, B, new THREE.Vector3(p.x, 0, p.z),
 					THREE.MathUtils.clamp(ta, 0, A.length),
 					THREE.MathUtils.clamp(tb, 0, B.length));
@@ -641,10 +649,10 @@ export const cornerPlugin = definePlugin('road.corner', {
 	// 因此与直线段路缘平滑相接（不产生折角），直角与非直角转角均适用。
 	// insetA / insetB：沿路缘方向的内缩量（边线取半个线宽，路面取 0）。
 	//
-	// sharp 标记：两条路缘延长线交点紧贴 P 的一侧（路缘线夹角很小，典型出现在
-	// 两条道路夹角 120°~180° 的缓弯上）。此时交点距离只有约半个车行道宽，
-	// 贝塞尔曲线退化成一个尖角，沿法线外扩人行道宽度还会自交、画出三角形尖刺。
-	// 调用方据此改用直线收口：沥青补一个小三角、人行道补一个四边形，稳定且无缝。
+	// sharp 标记：两条路缘延长线交点距离落在「正常圆角」区间之外。交点过近
+	// （夹角很小，二次贝塞尔被压成尖角）或过远（近乎直通的缓弯 / 小角度交叉的
+	// 内侧包角，二次贝塞尔弧顶鼓出十几米）时置位，此时同时生成三次贝塞尔圆角
+	// arc，调用方一律沿 arc 收口，尖角与鼓包都被抹成平滑圆角。
 	getCornerCurve(A, B, P, sA, sB, insetA = 0, insetB = 0) {
 		const uA = A.perp.clone().multiplyScalar(sA);
 		const uB = B.perp.clone().multiplyScalar(sB);
@@ -656,21 +664,65 @@ export const cornerPlugin = definePlugin('road.corner', {
 		const ctrl = cross ? new THREE.Vector3(cross.x, 0, cross.z) : va.clone().add(vb).sub(P);
 		// 同宽道路下交点距离为 halfW / cos(θ/2)，θ 为该侧路缘线夹角：
 		// θ = 90° → 1.41 halfW（正常圆角），θ = 30° → 1.03 halfW（退化为尖角），
-		// θ = 150° → 3.86 halfW（贝塞尔弧顶被甩到 2.4 halfW 外，远超路缘）。
-		// 因此两端都要判：交点过近（θ 小，尖角）与交点过远（θ 大，近乎直通的缓弯）
-		// 都不能用贝塞尔圆弧 —— 缓弯的弧顶会鼓出十几米压进人行道，
-		// 外扩时还会自交画出半圆鼓包和尖刺。这两种情况统一改用直线收口：
-		// 沥青补一个小三角、人行道补一个斜接四边形 / 五边形，尺度永远不超过路宽。
+		// θ = 150° → 3.86 halfW（二次贝塞尔弧顶被甩到 2.4 halfW 外，远超路缘）。
+		// 因此两端都要判：交点过近（θ 小，尖角）与交点过远（θ 大，近乎直通的缓弯、
+		// 两条道路小角度交叉时的内侧包角）都不能用二次贝塞尔 —— 前者被压成尖角，
+		// 后者弧顶会鼓出十几米压进人行道、外扩时还会自交画出半圆鼓包和尖刺。
 		// 以两条道路半宽之和为基准：0.6 对应 θ ≈ 56°，1.3 对应 θ ≈ 135°，
-		// 直角（0.71）与 120° 的 Y 型路口（1.0）都落在圆弧区间内。
+		// 直角（0.71）与 120° 的 Y 型路口（1.0）都落在二次贝塞尔区间内。
 		const size = A.halfW + B.halfW;
 		const ctrlDist = ctrl.distanceTo(P);
-		const sharp = ctrlDist < size * 0.6 || ctrlDist > size * 1.3;
-		return { ta, tb, ctrl, sharp };
+		const near = ctrlDist < size * 0.6;
+		const sharp = near || ctrlDist > size * 1.3;
+		// 尖角与宽角都用三次贝塞尔圆角，只是「夹角过小 / 过大」的成因不同：
+		//   夹角过小（near）：交点紧贴 P，二次贝塞尔的控制点被压到 P 附近，
+		//     曲线退化成一条几乎贴着端面的直线，转角就成了尖角 + 缺口；
+		//   夹角过大（宽角）：交点被甩到十几米外，二次贝塞尔的弧顶鼓到 2.4 halfW 以外，
+		//     既超出路缘又会让外扩的人行道自交。两条道路以小角度交叉时，内侧包角
+		//     就属于这一类（两条路缘几乎同向、交点落在端点背后很远）。
+		// 三次贝塞尔把两端控制柄都指向路缘延长线交点、长度取弦长的固定比例，
+		// 两端切线因此严格平行于各自路缘（与直线段路缘 G1 连续），
+		// 弧顶鼓出量只与弦长成正比、尺度有界（半径约 0.6~1.2 倍半宽，大于人行道宽度，
+		// 外扩不会自交），两种退化都被抹成平滑圆角。
+		let arc = null;
+		if (sharp) {
+			const dirA = ctrl.clone().sub(ta);
+			const dirB = ctrl.clone().sub(tb);
+			const ok = dirA.lengthSq() > 1e-12 && dirB.lengthSq() > 1e-12;
+			if (ok) {
+				dirA.normalize();
+				dirB.normalize();
+				const h = ta.distanceTo(tb) * 0.3;
+				arc = {
+					p0: ta.clone(),
+					p1: ta.clone().add(dirA.multiplyScalar(h)),
+					p2: tb.clone().add(dirB.multiplyScalar(h)),
+					p3: tb.clone()
+				};
+			}
+		}
+		return { ta, tb, ctrl, sharp, near, arc };
 	},
 
-	// 采样二次贝塞尔曲线
-	sampleCornerCurve({ ta, tb, ctrl }, steps) {
+	// 采样转角曲线：退化场景（sharp）走三次贝塞尔圆角（curve.arc），其余走二次贝塞尔
+	sampleCornerCurve(curve, steps) {
+		if (curve.arc) {
+			const { p0, p1, p2, p3 } = curve.arc;
+			const pts = [];
+			for (let i = 0; i <= steps; i++) {
+				const t = i / steps;
+				const k0 = (1 - t) * (1 - t) * (1 - t);
+				const k1 = 3 * t * (1 - t) * (1 - t);
+				const k2 = 3 * t * t * (1 - t);
+				const k3 = t * t * t;
+				pts.push(p0.clone().multiplyScalar(k0)
+					.add(p1.clone().multiplyScalar(k1))
+					.add(p2.clone().multiplyScalar(k2))
+					.add(p3.clone().multiplyScalar(k3)));
+			}
+			return pts;
+		}
+		const { ta, tb, ctrl } = curve;
 		const pts = [];
 		for (let i = 0; i <= steps; i++) {
 			const t = i / steps;

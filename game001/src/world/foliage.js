@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { positionLocal, referenceAttribute, vec3, float, sin, uniform, uv } from 'three/tsl';
 import { Tree, TreePreset } from '@dgreenheck/ez-tree';
 
-const windUniform = { value: 0 };
+const windUniform = uniform(0);
 
 function rng(seed) {
   let t = seed >>> 0;
@@ -24,7 +26,7 @@ const TREE_PRESETS = [
 ];
 
 function leafMaterial(base, tint) {
-  const material = new THREE.MeshStandardMaterial({
+  const material = new MeshStandardNodeMaterial({
     name: 'ez-leaves',
     map: base.map,
     color: new THREE.Color(tint),
@@ -35,22 +37,12 @@ function leafMaterial(base, tint) {
     dithering: true
   });
 
-  material.onBeforeCompile = (shader) => {
-    shader.uniforms.uWindTime = windUniform;
-    shader.vertexShader = 'uniform float uWindTime;\n' + shader.vertexShader;
-    shader.vertexShader = shader.vertexShader.replace(
-      '#include <begin_vertex>',
-      `#include <begin_vertex>
-      #ifdef USE_INSTANCING
-        vec3 iOrigin = instanceMatrix[ 3 ].xyz;
-        float phase = iOrigin.x * 0.11 + iOrigin.z * 0.09;
-        float sway = sin( uWindTime * 1.15 + phase ) * 0.05 * uv.y;
-        transformed.x += sway;
-        transformed.z += sway * 0.55;
-      #endif`
-    );
-  };
-  material.customProgramCacheKey = () => 'ez-leaves-wind';
+  /* 每株树用自身的世界原点错开相位，避免整片树林同步摆动；
+   * instanceMatrix 的平移分量即 origin，uv.y 让树冠顶部摆得更多 */
+  const origin = referenceAttribute('instanceMatrix', 'mat4').element(3).xyz;
+  const phase = origin.x.mul(0.11).add(origin.z.mul(0.09));
+  const sway = sin(windUniform.mul(1.15).add(phase)).mul(0.05).mul(uv().y);
+  material.positionNode = positionLocal.add(vec3(sway, float(0), sway.mul(0.55)));
   return material;
 }
 

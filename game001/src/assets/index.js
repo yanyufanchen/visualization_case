@@ -15,18 +15,14 @@
 import { countTris } from './geometry.js';
 import { materialCount } from './materials.js';
 import {
-  MEASURE, CHARACTER_IDS, buildCharacter, characterMeta, buildMannequin,
+  MEASURE, CHARACTER_IDS, buildCharacter, characterMeta, buildOutfitPreview,
+  attachOutfitAura, outfitShape,
 } from './characters.js';
-import { OUTFIT_IDS, buildOutfit, outfitMeta } from './outfits.js';
+import { createHumanoidRig, buildSkinnedRig, createPoseBones } from '../entities/rig.js';
+import { baseReady, createBaseRig } from './basemodel.js';
+import { OUTFIT_IDS, outfitMeta } from './outfits.js';
 import { WEAPONS, buildWeapon, weaponMeta } from './weapons.js';
 import { PROP_IDS, buildProp, propMeta } from './props.js';
-
-/** 服装预览：先出人台，再把服装挂上去，方便校验贴合度 */
-function buildOutfitPreview(id) {
-  const mannequin = buildMannequin('male');
-  mannequin.add(buildOutfit(id, mannequin.userData.measure || MEASURE));
-  return mannequin;
-}
 
 const WEAPON_IDS = WEAPONS.map((spec) => spec.id);
 
@@ -35,19 +31,57 @@ function weaponLevel(id) {
   return index < 0 ? 0 : index;
 }
 
+/** 把体型尺寸翻译成骨架参数（髋 / 腰 / 胸 / 颈 / 头与四肢关节位置） */
+export function rigDim(m) {
+  return {
+    hipY: m.hip, waistY: m.waist, chestY: m.chest, neckY: m.neck, chinY: m.chin,
+    headTop: m.top, shoulderX: m.shoulderX, shoulderY: m.shoulder,
+    wristX: m.shoulderX + m.armLen, legX: m.legX,
+    crotchY: m.hip - 0.10, kneeY: m.knee, ankleY: m.ankle,
+  };
+}
+
+/**
+ * 带骨骼的角色：顶点建模 → 自动蒙皮 → SkinnedMesh
+ * 优先使用外部基准骨架（X Bot / Mixamo），骨架就绪前回落到程序化骨架，
+ * 两条路径产出的 Group 结构一致，图鉴的换装 / 姿态 / 布料逻辑通用。
+ */
+function buildRiggedCharacter(id) {
+  const base = createBaseRig(id);
+  const source = buildCharacter(id, base ? { measure: base.measure } : {});
+  const m = base ? base.measure : (source.userData.measure || MEASURE);
+
+  let object;
+  if (base) {
+    const poseBones = createPoseBones(base.bones);
+    object = buildSkinnedRig(source, base.rig, { poseBones });
+  } else {
+    object = buildSkinnedRig(source, createHumanoidRig(rigDim(m)));
+  }
+
+  object.userData.measure = m;
+  object.userData.characterId = id;
+  object.userData.baseSkeleton = !!base;
+  /* 灵气是 Points，自动蒙皮不会搬走它，因此在蒙皮结果上重新挂一次 */
+  attachOutfitAura(object, outfitShape(id, characterMeta(id).outfit));
+  disposeObject(source);
+  return object;
+}
+
 export const CATEGORIES = [
   {
     id: 'character',
     label: '角色',
-    desc: '完整角色：裸身 + 服装 + 兵器，按部件拆分',
+    desc: '完整角色：裸身 + 服装，按部件拆分',
     ids: CHARACTER_IDS,
     meta: characterMeta,
-    build: (id) => buildCharacter(id),
+    build: (id) => buildRiggedCharacter(id),
+    statsBuild: (id) => buildCharacter(id),
   },
   {
     id: 'outfit',
     label: '服装',
-    desc: '人台 + 服装组件，用于校验领口与下摆贴合',
+    desc: '仅服装本体，不含人台，用于校验领口与下摆的独立外形',
     ids: OUTFIT_IDS,
     meta: outfitMeta,
     build: buildOutfitPreview,
@@ -59,6 +93,7 @@ export const CATEGORIES = [
     ids: WEAPON_IDS,
     meta: (id) => weaponMeta(weaponLevel(id)),
     build: (id) => buildWeapon(weaponLevel(id)),
+    statsBuild: (id) => buildWeapon(weaponLevel(id), { fx: false }),
   },
   {
     id: 'prop',
@@ -71,6 +106,9 @@ export const CATEGORIES = [
 ];
 
 export const CATEGORY_IDS = CATEGORIES.map((category) => category.id);
+
+/** 外部基准骨架的加载状态，图鉴在生成角色前先 await 一次 */
+export { baseReady };
 
 export function getCategory(id) {
   return CATEGORIES.find((category) => category.id === id) || CATEGORIES[0];
@@ -103,21 +141,24 @@ export function assetStats(object) {
   return { tris: countTris(object), meshes, materials: materials.size };
 }
 
-/** 释放一棵资源树的几何体（材质是全局单例，不能释放） */
+/** 释放一棵资源树的几何体（材质是全局单例，不能释放；粒子材质是本实例私有，需要释放） */
 export function disposeObject(object) {
   object.traverse((child) => {
-    if (child.isMesh && child.geometry) child.geometry.dispose();
+    if ((child.isMesh || child.isPoints) && child.geometry) child.geometry.dispose();
+    if (child.isPoints && child.material) child.material.dispose();
   });
 }
 
-/** 全库汇总：条目数 / 总面数 / 总网格数 / 共享材质数 */
+/** 全库汇总：条目数 / 总面数 / 总网格数 / 共享材质数
+ *  角色分类用 statsBuild 走未蒙皮版本，统计结果相同但省掉自动蒙皮的耗时 */
 export function libraryTotals() {
   let items = 0;
   let tris = 0;
   let meshes = 0;
   for (const category of CATEGORIES) {
+    const builder = category.statsBuild || category.build;
     for (const id of category.ids) {
-      const object = category.build(id);
+      const object = builder(id);
       const stats = assetStats(object);
       tris += stats.tris;
       meshes += stats.meshes;

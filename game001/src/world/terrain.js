@@ -38,6 +38,9 @@ export function buildTerrain(root, opts = {}) {
 
   const groundY = makeGrid(minX, minZ, cols, rows, EMPTY);
   const waterY = makeGrid(minX, minZ, cols, rows, EMPTY);
+  /* 建筑与桥面也各自记一张高度图：角色要能踩上石阶、拱桥与屋顶，
+   * 只有「阻挡位」是不够的，必须知道这些实心表面的顶面高度 */
+  const solidY = makeGrid(minX, minZ, cols, rows, EMPTY);
   const solid = new Uint8Array(cols * rows);
 
   const view = { minX, minZ, cols, rows, step };
@@ -112,6 +115,15 @@ export function buildTerrain(root, opts = {}) {
           for (let j = j0; j <= j1; j++) {
             for (let i = i0; i <= i1; i++) solid[j * cols + i] = 1;
           }
+          /* 同一批三角形再光栅化一次顶面高度：只有接近水平的朝上面
+           * 才值得踩（竖直的墙面若也写高度，会把角色吸到墙上） */
+          const nx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+          const ny = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+          const nz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+          const nl = Math.hypot(nx, ny, nz) || 1;
+          if (ny / nl > 0.55) {
+            rasterTriangle(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, solidY);
+          }
         } else {
           rasterTriangle(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
             mode === 'water' ? waterY : groundY);
@@ -162,6 +174,40 @@ export function buildTerrain(root, opts = {}) {
     return waterY[k];
   }
 
+  /**
+   * 给定脚底高度，返回该点可以踩上去的最高表面。
+   * 地面层与建筑顶面都参与比较，但只接受不高于 fromY + step 的表面：
+   *   step 大 → 可以迈上矮台阶、走上桥头与楼梯；
+   *   step 小 → 只能吸附到脚下的表面（落地判定用）。
+   * 返回 null 表示该点没有任何可站表面（前方是墙，或者地图外没有地面）。
+   */
+  function standAt(x, z, fromY, step) {
+    const limit = fromY + step;
+    const k = cellIndex(x, z);
+    let best = null;
+    if (k >= 0) {
+      const g = groundY[k];
+      if (g > EMPTY && g <= limit) best = g;
+      const s = solidY[k];
+      if (s > EMPTY && s <= limit && (best === null || s > best)) best = s;
+    }
+    if (best !== null) return best;
+    if (k < 0) {
+      const g = groundAt(x, z);
+      if (g !== null && g <= limit) return g;
+    }
+    return null;
+  }
+
+  /** 该点最高的可站表面（含建筑顶面），用于落点预览等不需要高度限制的场合 */
+  function surfaceAt(x, z) {
+    const k = cellIndex(x, z);
+    if (k < 0) return groundAt(x, z);
+    let best = groundY[k] > EMPTY ? groundY[k] : null;
+    if (solidY[k] > EMPTY && (best === null || solidY[k] > best)) best = solidY[k];
+    return best === null ? groundAt(x, z) : best;
+  }
+
   function isWater(x, z) {
     const w = waterAt(x, z);
     if (w <= EMPTY) return false;
@@ -186,6 +232,8 @@ export function buildTerrain(root, opts = {}) {
     waterAt,
     isWater,
     isBlocked,
+    standAt,
+    surfaceAt,
     sample,
     get bounds() { return box; }
   };

@@ -89,11 +89,12 @@ export const carriagewayPlugin = definePlugin('road.carriageway', {
 
 		// 外侧路缘不再相交形成尖角，改为圆角曲线：
 		// 两端落在两条道路的路缘端头、切线平行于路缘，与直线段路面平滑相接。
-		// 路缘线夹角过小（尖角）或过大（近乎直通的缓弯）时曲线会失控（尖刺 / 十几米大鼓包），
-		// 直接用两条路缘端点构成的小三角收口，尺度永远不超过路宽。
+		// 夹角过小 / 过大（二次贝塞尔退化的尖角、缓弯）由 getCornerCurve 返回
+		// 三次贝塞尔圆角（curve.arc），补角沿圆弧收口，尖角被抹圆；
+		// 只有极端退化（无法给出控制柄方向）才退回两条路缘端点构成的小三角。
 		const curve = this.getCornerCurve(A, B, P, sA, sB, 0, 0);
 		// 确保与主路面一致的逆时针绕序，避免背面朝上被裁剪
-		const poly = this.ensureCCW((outer && !curve.sharp)
+		const poly = this.ensureCCW((outer && (curve.arc || !curve.sharp))
 			? [P.clone(), ...this.sampleCornerCurve(curve, steps)]
 			: [P.clone(), curve.ta.clone(), curve.tb.clone()]);
 
@@ -139,8 +140,8 @@ export const paintPlugin = definePlugin('road.paint', {
 		const offA = Math.max(insetA, half);
 		const offB = Math.max(insetB, half);
 		let pts;
-		if (curb.sharp) {
-			// 尖锐侧圆弧退化，边线直接两点直线连接两个路缘端点，避免曲线自交
+		if (curb.sharp && !curb.arc) {
+			// 极端退化（无可用圆角曲线）时边线直接两点直线连接两个路缘端点，避免曲线自交
 			pts = [
 				this.sidePoint(P, A, sA * Math.max(A.halfW - offA, 1e-3)),
 				this.sidePoint(P, B, sB * Math.max(B.halfW - offB, 1e-3))
@@ -518,7 +519,7 @@ export const sidewalkPlugin = definePlugin('road.sidewalk', {
 			// 都不是一条直线，按「平行于交叉道路外沿」的直线裁剪会让条带与真实路缘错开
 			// （斜交时尤其明显，条带整段压在沥青上、或与转角件之间留出十几厘米的缝）。
 			// 完整条带只按各道路真实的车行道占地裁剪，路缘一律贴着实测几何走。
-			const multi = this.segmentAtMultiJunction(seg) || this.segmentOnCurvedCrossing(seg);
+			const multi = this.segmentAtMultiJunction(seg) || this.segmentOnCurvedCrossing(seg) || this.segmentOnShallowCrossing(seg);
 			[1, -1].forEach(sSide => {
 				if (multi) {
 					this.buildFullBandPieces(seg, sSide).forEach(poly => this.addSidewalkStrip(seg, poly, mat, height));
@@ -542,6 +543,20 @@ export const sidewalkPlugin = definePlugin('road.sidewalk', {
 	segmentOnCurvedCrossing(seg) {
 		if (seg.curved) return true;
 		return seg.intersections.some(int => int.crossRoad && int.crossRoad.curved);
+	},
+
+	// 两条道路以锐角（< 45°）斜交：此时「平行于交叉道路人行道外沿」的裁剪线
+	// 与本条道路近乎平行，条带会被斜切出一条几十米长的尖楔，转角件只能补出
+	// 同样细长的楔形薄片（俯视是一条刀刃状的尖角，3D 里是一堵竖起来的窄墙）。
+	// 这种路口改走完整条带：条带按真实车行道占地裁剪、条带之间互相去重，
+	// 楔形区域被两侧条带自然铺满，不再产生细长补件。
+	segmentOnShallowCrossing(seg) {
+		return seg.intersections.some(int => {
+			const B = int.crossRoad;
+			if (!B) return false;
+			const sin = Math.abs(seg.dir.x * B.dir.z - seg.dir.z * B.dir.x);
+			return sin < Math.sin(Math.PI / 4);
+		});
 	},
 
 	// 整条道路某一侧的完整人行道带：直接取 lateral ∈ [halfW, halfW+sw] 的矩形，
@@ -653,6 +668,15 @@ export const sidewalkPlugin = definePlugin('road.sidewalk', {
 		// 就不会被另一侧连续的条带覆盖，必须补上，否则路口外侧会露出背景
 		//（T 型 / 十字路口远端外侧的 4×4 m 缺口，就是漏判这一侧造成的）。
 		// 补件与条带 / 沥青 / 其它补件的重叠，统一由 addSidewalkPolygon 的去重逻辑切掉。
+		// 两条道路以锐角（< 45°）斜交，无论横穿、T 型还是端点相接的 V 型：
+		// 路口处的空缺由完整条带（buildFullBandPieces）铺满，条带按真实车行道占地裁剪，
+		// 边界就是两条路缘；V 型的外侧角另有 L 型包裹件沿圆角外扩，都不需要这块补件。
+		// 若仍补这个平行四边形，四条边界线两两求交、夹角越小交点越远，
+		// 会沿两条近乎平行的路缘甩出一片长尖楔（实测 20° 夹角下顶点伸到路口外 11.5 m，
+		// 俯视就是人行道外沿多出两个向下的尖刺），故锐角斜交一律跳过。
+		const sinCross = Math.abs(A.dir.x * B.dir.z - A.dir.z * B.dir.x);
+		if (sinCross < Math.sin(Math.PI / 4)) return;
+
 		const aBodyDir = aEndSign === 1 ? A.dir.clone().negate() : A.dir.clone();
 		const bBodyDir = bEndSign === 1 ? B.dir.clone().negate() : B.dir.clone();
 		const aTrimmed = bEndSign === 0 || bBodyDir.dot(A.perp) * sA > 0;
@@ -776,10 +800,9 @@ export const sidewalkPlugin = definePlugin('road.sidewalk', {
 		// 因此转角件与条带、路面补角都只共边、不重叠。
 		// 三条及以上道路共端点（三等分 Y 型路口）同样走这套：每个空扇区各铺一块，
 		// 扇区之间被道路车行道隔开，天然互不重叠。
-		if (curve.sharp) {
-			// 缓弯（两条道路夹角 120°~180°）时内边界曲率半径远小于人行道宽度，
-			// 沿法线外扩会自交，画出三角形尖刺。此时内边界直接取两个路缘端点，
-			// 外边界沿两条人行道外沿走，用四边形 / 五边形收口。
+		if (curve.sharp && !curve.arc) {
+			// 极端退化（两条路缘线近乎重合、无法给出圆角控制柄方向）时，
+			// 内边界直接取两个路缘端点，外边界沿两条人行道外沿走，用四边形 / 五边形收口。
 			// 臂必须与两侧条带的端面完全重合：条带在路口端是按垂直于本段的方向切口、
 			// 止于端点参数（起点 t=0 / 终点 t=length），因此内沿端点取 P + aIn*perp、
 			// 外沿端点取 P + aOut*perp。若改用圆弧切点（curve.ta / curve.tb，参数在端点之内），
